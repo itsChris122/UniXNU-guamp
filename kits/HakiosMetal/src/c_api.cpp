@@ -344,6 +344,15 @@ int hakios_metal_argument_buffer_layout(const void* bitcode, size_t size, unsign
     return int(members.size());
 }
 
+int hakios_metal_bitcode_resolve_constants(const void* bitcode, size_t size, const char* const* names, unsigned count, unsigned* outIndices) {
+    std::string why;
+    if (!resolveFunctionConstants(bitcode, size, names, count, outIndices, &why)) {
+        failed(why);
+        return -1;
+    }
+    return 0;
+}
+
 int hakios_metal_kernel_resource(hakios_metal_kernel* k, unsigned i, unsigned* kind, unsigned* index, unsigned* sizeBytes) {
     if (i >= k->kernel->resources.size()) return -1;
     const Resource& r = k->kernel->resources[i];

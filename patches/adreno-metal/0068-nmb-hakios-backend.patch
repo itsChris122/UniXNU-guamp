@@ -160,7 +160,7 @@ new file mode 100644
 index 0000000..a8e174b
 --- /dev/null
 +++ b/bridge/NativeMetalHakiosRuntime.cpp
-@@ -0,0 +1,3105 @@
+@@ -0,0 +1,3133 @@
 +/* SPDX-License-Identifier: MIT */
 +/* Clean-room nmb-hakios runtime backend: implements AdrenoMetal's NmbRuntimeOps C ABI
 + * (bridge/NativeMetalObjects.h + bridge/NativeMetalRuntime.h) on top of hakios-metal's
@@ -348,7 +348,7 @@ index 0000000..a8e174b
 +            const uint32_t sz = rd_u32_be(raw.data() + rec + 12);
 +            if (off > raw.size() || sz > raw.size() - off || sz < 0x58) continue;
 +            if (std::memcmp(raw.data() + off, "MTLB", 4) != 0) continue;
-+            if (cputype == 0x01000013u /* AIR64 */) {
++            if (cputype == 0x01000017u /* AIR64 iOS17 */ || cputype == 0x01000013u /* AIR64 */) {
 +                chosen_off = off;
 +                chosen_sz = sz;
 +                break;
@@ -1627,13 +1627,41 @@ index 0000000..a8e174b
 +        set_error(std::string("function not found in metallib: ") + name);
 +        return nullptr;
 +    }
++    /* Resolve any named function constants (e.g. QuartzCore's fc_attachment_count) in one pass over the AIR bitcode. */
++    std::vector<const char *> named_ptrs;
++    std::vector<uint32_t> named_slots;
++    for (uint32_t i = 0; i < count; ++i) {
++        if (constants[i].name && constants[i].name[0] != '\0') {
++            named_ptrs.push_back(constants[i].name);
++            named_slots.push_back(i);
++        }
++    }
++    std::vector<unsigned> resolved_indices(named_ptrs.size(), ~0u);
++    if (!named_ptrs.empty()) {
++        if (fe->bc_size == 0 || fe->bc_offset + fe->bc_size > lib->raw_bytes.size()) {
++            set_error(std::string("named function constant requires AIR bitcode slice for ") + name);
++            return nullptr;
++        }
++        if (hakios_metal_bitcode_resolve_constants(lib->raw_bytes.data() + fe->bc_offset, fe->bc_size,
++                                                   named_ptrs.data(), static_cast<unsigned>(named_ptrs.size()),
++                                                   resolved_indices.data()) != 0) {
++            set_hm_error("hakios_metal_bitcode_resolve_constants failed");
++            return nullptr;
++        }
++    }
++
 +    std::vector<hakios_metal_constant> hconsts;
 +    hconsts.reserve(count);
++    size_t named_cursor = 0;
 +    for (uint32_t i = 0; i < count; ++i) {
 +        const NmbConstant &c = constants[i];
++        unsigned idx = static_cast<unsigned>(c.index);
 +        if (c.name && c.name[0] != '\0') {
-+            set_error(std::string("named function constant not supported by hakios-metal: ") + c.name);
-+            return nullptr;
++            idx = resolved_indices[named_cursor++];
++            if (idx == ~0u) {
++                /* Per Metal semantics, a named constant not declared by this function is silently ignored. */
++                continue;
++            }
 +        }
 +        if (c.length > 8) {
 +            set_error("function constant larger than 64 bits not supported by hakios_metal_constant");
@@ -1646,7 +1674,7 @@ index 0000000..a8e174b
 +        if (c.type == 53 /* MTLDataTypeBool */) {
 +            bits = (bits & 0xffull) ? 1ull : 0ull;
 +        }
-+        hconsts.push_back(hakios_metal_constant{static_cast<unsigned>(c.index), bits});
++        hconsts.push_back(hakios_metal_constant{idx, bits});
 +    }
 +    auto fn = std::make_shared<HakiosFunction>();
 +    fn->lib = std::move(lib);

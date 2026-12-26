@@ -110,6 +110,11 @@ const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
  * most MAX of them). Returns how many members the set has -- more than MAX means the arrays were too short -- or -1 with
  * hakios_metal_error(): the front end refused the function, or there is no set at that index. Only the front end runs. */
 int hakios_metal_argument_buffer_layout(const void *bitcode, size_t size, unsigned set, unsigned *ids, unsigned *offsets, unsigned max);
+/* Resolve named function constants (e.g. "fc_attachment_count") in a module's AIR bitcode to their
+ * [[function_constant(index)]] indices. For each i in [0, count), writes the index into out_indices[i],
+ * or UINT32_MAX (0xffffffffu) if the module does not declare that name. Returns 0 on success, -1 on error. */
+int hakios_metal_bitcode_resolve_constants(const void *bitcode, size_t size, const char *const *names,
+    unsigned count, unsigned *out_indices);
 /* the bytes of GPU memory DEVICE has allocated and not given back: buffers, textures and the driver's own (command
  * streams, tables); not an IOSurface's, which is its owner's. MTLDevice's currentAllocatedSize. */
 uint64_t hakios_metal_device_allocated_bytes(hakios_metal_device *device);

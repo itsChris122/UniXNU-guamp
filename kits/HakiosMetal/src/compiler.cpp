@@ -11,6 +11,7 @@
 // under -Wextra, so the Makefile hands them in as system headers (tools/compiler.mk)
 #include "nir.h"
 #include "nir_air.h"
+#include "air_module.h"
 #include "ir3/ir3_compiler.h"
 #include "ir3/ir3_nir.h"
 #include "ir3/ir3_shader.h"
@@ -41,6 +42,11 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage>, std
 }
 
 bool argumentBufferLayout(const void*, size_t, uint32_t, std::vector<std::pair<uint32_t, uint32_t>>*, std::string* why) {
+    *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
+    return false;
+}
+
+bool resolveFunctionConstants(const void*, size_t, const char* const*, unsigned, unsigned*, std::string* why) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return false;
 }
@@ -1598,6 +1604,76 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
                                (sets.empty() ? "none" : sets) + "; " + std::to_string(t.info.num_resources) + " resources read)");
     }
     std::sort(members->begin(), members->end());
+    return true;
+}
+
+bool resolveFunctionConstants(const void* bitcode, size_t size, const char* const* names, unsigned count, unsigned* outIndices, std::string* why) {
+    if (outIndices != nullptr) {
+        for (unsigned i = 0; i < count; i++) outIndices[i] = ~0u;
+    }
+    if (count == 0) return true;
+    if (bitcode == nullptr || size == 0 || names == nullptr || outIndices == nullptr) {
+        return refuse(why, "resolveFunctionConstants: null bitcode or output array");
+    }
+    const uint8_t* raw = static_cast<const uint8_t*>(bitcode);
+    if (size >= 16) {
+        const uint32_t magic = uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) | (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
+        if (magic == 0x0B17C0DEu) {
+            const uint32_t off = uint32_t(raw[8]) | (uint32_t(raw[9]) << 8) | (uint32_t(raw[10]) << 16) | (uint32_t(raw[11]) << 24);
+            const uint32_t sz = uint32_t(raw[12]) | (uint32_t(raw[13]) << 8) | (uint32_t(raw[14]) << 16) | (uint32_t(raw[15]) << 24);
+            if (off <= size && sz <= size - off) {
+                raw += off;
+                size = sz;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> g(gCompilerLock);
+    void* mem = ralloc_context(nullptr);
+    const char* err = nullptr;
+    struct air_module* m = air_module_read(mem, raw, size, &err);
+    if (m == nullptr) {
+        std::string msg = std::string("air_module_read failed: ") + (err ? err : "unknown error");
+        ralloc_free(mem);
+        return refuse(why, msg);
+    }
+    const struct air_named_md* n = nullptr;
+    for (unsigned i = 0; i < m->num_named_md; i++) {
+        if (m->named_md[i].name != nullptr && std::strcmp(m->named_md[i].name, "air.function_constants") == 0) {
+            n = &m->named_md[i];
+            break;
+        }
+    }
+    if (n != nullptr) {
+        for (unsigned i = 0; i < n->num_ops; i++) {
+            const struct air_md* node = n->ops[i];
+            if (node == nullptr || node->kind != AIR_MD_NODE) continue;
+            // !{ptr @g, !"type", !"name", i32 index, i1 required}: last string before first integer (air_to_nir.c:5708)
+            const char* declName = nullptr;
+            for (unsigned k = 0; k < node->num_ops; k++) {
+                const struct air_md* op = node->ops[k];
+                if (op == nullptr) continue;
+                if (op->kind == AIR_MD_STRING) {
+                    const char* str = air_md_string(op);
+                    if (str != nullptr) declName = str;
+                    continue;
+                }
+                if (op->kind == AIR_MD_VALUE) {
+                    uint64_t idx = 0;
+                    if (air_const_uint(op->value, &idx)) {
+                        if (declName != nullptr) {
+                            for (unsigned q = 0; q < count; q++) {
+                                if (names[q] != nullptr && std::strcmp(names[q], declName) == 0) {
+                                    outIndices[q] = static_cast<unsigned>(idx);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    ralloc_free(mem);
     return true;
 }
 
