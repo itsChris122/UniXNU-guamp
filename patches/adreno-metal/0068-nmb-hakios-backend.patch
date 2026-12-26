@@ -160,7 +160,7 @@ new file mode 100644
 index 0000000..a8e174b
 --- /dev/null
 +++ b/bridge/NativeMetalHakiosRuntime.cpp
-@@ -0,0 +1,3025 @@
+@@ -0,0 +1,3105 @@
 +/* SPDX-License-Identifier: MIT */
 +/* Clean-room nmb-hakios runtime backend: implements AdrenoMetal's NmbRuntimeOps C ABI
 + * (bridge/NativeMetalObjects.h + bridge/NativeMetalRuntime.h) on top of hakios-metal's
@@ -927,12 +927,37 @@ index 0000000..a8e174b
 +};
 +
 +constexpr AnswerEntry kAnswers[] = {
++    /* Public counts */
 +    {"maxThreadgroupMemoryLength", NMB_ANSWER_COUNT},
 +    {"argumentBuffersSupport", NMB_ANSWER_COUNT},
 +    {"readWriteTextureSupport", NMB_ANSWER_COUNT},
 +    {"maxColorAttachments", NMB_ANSWER_COUNT},
 +    {"minConstantBufferAlignmentBytes", NMB_ANSWER_COUNT},
 +    {"deviceLinearReadOnlyTextureAlignmentBytes", NMB_ANSWER_COUNT},
++    /* Private counts matching metal2vulkan PrivateCount::ALL */
++    {"deviceLinearTextureAlignmentBytes", NMB_ANSWER_COUNT},
++    {"linearTextureAlignmentBytes", NMB_ANSWER_COUNT},
++    {"iosurfaceTextureAlignmentBytes", NMB_ANSWER_COUNT},
++    {"iosurfaceReadOnlyTextureAlignmentBytes", NMB_ANSWER_COUNT},
++    {"maxFragmentBuffers", NMB_ANSWER_COUNT},
++    {"maxComputeBuffers", NMB_ANSWER_COUNT},
++    {"maxTileBuffers", NMB_ANSWER_COUNT},
++    {"maxVertexTextures", NMB_ANSWER_COUNT},
++    {"maxFragmentTextures", NMB_ANSWER_COUNT},
++    {"maxComputeTextures", NMB_ANSWER_COUNT},
++    {"maxTileTextures", NMB_ANSWER_COUNT},
++    {"maxVertexSamplers", NMB_ANSWER_COUNT},
++    {"maxFragmentSamplers", NMB_ANSWER_COUNT},
++    {"maxComputeSamplers", NMB_ANSWER_COUNT},
++    {"maxTileSamplers", NMB_ANSWER_COUNT},
++    {"maxComputeLocalMemorySizes", NMB_ANSWER_COUNT},
++    {"maxComputeThreadgroupMemoryAlignmentBytes", NMB_ANSWER_COUNT},
++    {"maxPredicatedNestingDepth", NMB_ANSWER_COUNT},
++    {"maxRasterizationRateLayerCount", NMB_ANSWER_COUNT},
++    {"maxTextureWidth2D", NMB_ANSWER_COUNT},
++    {"maxTextureHeight2D", NMB_ANSWER_COUNT},
++    {"maxTotalComputeThreadsPerThreadgroup", NMB_ANSWER_COUNT},
++    /* Public flags */
 +    {"areRasterOrderGroupsSupported", NMB_ANSWER_FLAG},
 +    {"supportsRasterOrderGroups", NMB_ANSWER_FLAG},
 +    {"isDepth24Stencil8PixelFormatSupported", NMB_ANSWER_FLAG},
@@ -943,7 +968,28 @@ index 0000000..a8e174b
 +    {"supportsYCBCRFormats12", NMB_ANSWER_FLAG},
 +    {"supportsYCBCRPackedFormats12", NMB_ANSWER_FLAG},
 +    {"supportsSIMDGroup", NMB_ANSWER_FLAG},
++    /* Private flags matching metal2vulkan PrivateFlag::ALL (supportsNativeHardwareFP16 selects fixed_frag_lph_cpf on iPadOS 17.7) */
++    {"isFramebufferReadSupported", NMB_ANSWER_FLAG},
++    {"isRGB10A2GammaSupported", NMB_ANSWER_FLAG},
++    {"supportsBufferWithAddressRanges", NMB_ANSWER_FLAG},
++    {"supportsBufferWithIOSurface", NMB_ANSWER_FLAG},
++    {"supportsCommandBufferJump", NMB_ANSWER_FLAG},
++    {"supportsDynamicAttributeStride", NMB_ANSWER_FLAG},
 +    {"supportsExtendedXR10Formats", NMB_ANSWER_FLAG},
++    {"supportsFloat16BCubicFiltering", NMB_ANSWER_FLAG},
++    {"supportsHeapWithAddressRanges", NMB_ANSWER_FLAG},
++    {"supportsImageBlocks", NMB_ANSWER_FLAG},
++    {"supportsMemoryOrderAtomics", NMB_ANSWER_FLAG},
++    {"supportsNativeHardwareFP16", NMB_ANSWER_FLAG},
++    {"supportsNonSquareTileShaders", NMB_ANSWER_FLAG},
++    {"supportsProgrammableSamplePositions", NMB_ANSWER_FLAG},
++    {"supportsResourceDetachBacking", NMB_ANSWER_FLAG},
++    {"supportsSharedTextureHandles", NMB_ANSWER_FLAG},
++    {"supportsSIMDReduction", NMB_ANSWER_FLAG},
++    {"supportsSIMDShuffleAndFill", NMB_ANSWER_FLAG},
++    {"supportsTexture2DMultisampleArray", NMB_ANSWER_FLAG},
++    {"supportsTileShaders", NMB_ANSWER_FLAG},
++    /* Parameterized queries */
 +    {"minimumLinearTextureAlignmentForPixelFormat:", NMB_ANSWER_COUNT_ARG},
 +    {"supportsTextureSampleCount:", NMB_ANSWER_FLAG_ARG},
 +    {"supportsVertexAmplificationCount:", NMB_ANSWER_FLAG_ARG},
@@ -980,7 +1026,41 @@ index 0000000..a8e174b
 +    if (s == "supportsSamplerReductionMode") { *out = 0; return true; }
 +    if (s == "supportsYCBCRFormats12" || s == "supportsYCBCRPackedFormats12") { *out = 0; return true; }
 +    if (s == "supportsSIMDGroup") { *out = 1; return true; }
-+    if (s == "supportsExtendedXR10Formats") { *out = 0; return true; }
++    /* Private counts (Adreno 610 / HakiosMetal limits) */
++    if (s == "deviceLinearTextureAlignmentBytes" || s == "linearTextureAlignmentBytes" ||
++        s == "iosurfaceTextureAlignmentBytes" || s == "iosurfaceReadOnlyTextureAlignmentBytes") {
++        *out = kLinearRowAlignment;
++        return true;
++    }
++    if (s == "maxFragmentBuffers" || s == "maxComputeBuffers") { *out = 31; return true; }
++    if (s == "maxVertexTextures" || s == "maxFragmentTextures" || s == "maxComputeTextures") { *out = 16; return true; }
++    if (s == "maxVertexSamplers" || s == "maxFragmentSamplers" || s == "maxComputeSamplers") { *out = 16; return true; }
++    if (s == "maxTileBuffers" || s == "maxTileTextures" || s == "maxTileSamplers" ||
++        s == "maxPredicatedNestingDepth" || s == "maxRasterizationRateLayerCount") {
++        *out = 0;
++        return true;
++    }
++    if (s == "maxComputeLocalMemorySizes") { *out = 16384; return true; }
++    if (s == "maxComputeThreadgroupMemoryAlignmentBytes") { *out = 16; return true; }
++    if (s == "maxTextureWidth2D" || s == "maxTextureHeight2D") { *out = 16384; return true; }
++    if (s == "maxTotalComputeThreadsPerThreadgroup") { *out = 512; return true; }
++    /* Private flags (supportsNativeHardwareFP16=1 selects fixed_frag_lph_cpf in QuartzCore 17.7) */
++    if (s == "supportsNativeHardwareFP16" || s == "isFramebufferReadSupported" ||
++        s == "supportsBufferWithIOSurface" || s == "isRGB10A2GammaSupported") {
++        *out = 1;
++        return true;
++    }
++    if (s == "supportsExtendedXR10Formats" || s == "supportsBufferWithAddressRanges" ||
++        s == "supportsCommandBufferJump" || s == "supportsDynamicAttributeStride" ||
++        s == "supportsFloat16BCubicFiltering" || s == "supportsHeapWithAddressRanges" ||
++        s == "supportsImageBlocks" || s == "supportsMemoryOrderAtomics" ||
++        s == "supportsNonSquareTileShaders" || s == "supportsProgrammableSamplePositions" ||
++        s == "supportsResourceDetachBacking" || s == "supportsSharedTextureHandles" ||
++        s == "supportsSIMDReduction" || s == "supportsSIMDShuffleAndFill" ||
++        s == "supportsTexture2DMultisampleArray" || s == "supportsTileShaders") {
++        *out = 0;
++        return true;
++    }
 +    if (s == "minimumLinearTextureAlignmentForPixelFormat:") {
 +        if (arg == 0) {
 +            set_error("invalid pixel format 0");
