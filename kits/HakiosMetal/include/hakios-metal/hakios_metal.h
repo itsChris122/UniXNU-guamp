@@ -76,6 +76,7 @@ uint64_t hakios_metal_gpu_id(hakios_metal_device *device);
 int hakios_metal_has_compiler(void);
 
 hakios_metal_buffer *hakios_metal_buffer_new(hakios_metal_device *device, uint64_t length);
+hakios_metal_buffer *hakios_metal_buffer_new_no_copy(hakios_metal_device *device, void *pointer, uint64_t length, void (*release)(void *, void *, uint64_t), void *context);
 void hakios_metal_buffer_free(hakios_metal_buffer *buffer);
 void *hakios_metal_buffer_contents(hakios_metal_buffer *buffer);
 uint64_t hakios_metal_buffer_length(hakios_metal_buffer *buffer);

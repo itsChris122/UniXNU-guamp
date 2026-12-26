@@ -31,6 +31,7 @@ enum Request : uint32_t {
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
+    kHakiosHostImport = 0x7f, // guamp: pin page-aligned caller memory as a GPU BO via NativeAdrenoMethodBoImport (no-copy)
 };
 
 struct MsmTimespec { int64_t seconds, nanoseconds; };
@@ -65,6 +66,12 @@ static_assert(sizeof(MsmWaitFence) == 32, "msm_drm.h layout");
 static_assert(sizeof(HakiosSurface) == 40, "hakios.gpu.cpp layout");
 
 // what the kernel says of an IOSurface whose memory became a buffer
+struct HakiosHostImport {
+    uint64_t address;
+    uint64_t size;
+    uint32_t handle;
+    uint32_t pad;
+};
 struct SurfaceInfo {
     uint64_t size = 0;
     uint32_t offset = 0, rowBytes = 0, width = 0, height = 0, pixelFormat = 0, planes = 0;
@@ -173,6 +180,7 @@ public:
     // (command.cpp: surfaceBuffer). nullptr with *error: ENOENT no such surface, ENOTSUP a surface around a program's
     // own memory, ENOMEM.
     std::unique_ptr<Bo> surfaceBo(uint32_t surfaceId, SurfaceInfo* info, int* error);
+    std::unique_ptr<Bo> importHostBo(void* pointer, uint64_t bytes, int* error);
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
     // handle left open for the owner to close
     void disown(std::unique_ptr<Bo> bo);

@@ -68,6 +68,33 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why) {
     return addressed(new Buffer(std::move(bo), length));
 }
 
+std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* pointer, uint64_t length, void (*release)(void*, void*, uint64_t), void* context, std::string* why) {
+    if (pointer == nullptr || length == 0) {
+        *why = "no-copy buffer requires non-null pointer and positive length";
+        return nullptr;
+    }
+    int error = 0;
+    std::unique_ptr<Bo> bo = gpu.importHostBo(pointer, length, &error);
+    if (bo == nullptr) {
+        *why = "host buffer import of " + std::to_string(length) + " bytes failed: " + strerror(error);
+        return nullptr;
+    }
+    Buffer* raw = new Buffer(std::move(bo), length);
+    const uint64_t at = raw->gpuAddress();
+    std::shared_ptr<Buffer> b(raw, [at, release, context, pointer, length](Buffer* x) {
+        {
+            std::lock_guard<std::mutex> g(gAddressLock);
+            auto it = gByAddress.find(at);
+            if (it != gByAddress.end() && it->second.expired()) gByAddress.erase(it);
+        }
+        delete x;
+        if (release != nullptr) release(context, pointer, length);
+    });
+    std::lock_guard<std::mutex> g(gAddressLock);
+    gByAddress[at] = b;
+    return b;
+}
+
 namespace {
 // One slab is 32 draw tables. Pieces are cut at 256 bytes, which is more than anything in them wants (128 for a
 // program's preload and the border colour, 64 for a texture descriptor), and a piece of a page or more starts on a

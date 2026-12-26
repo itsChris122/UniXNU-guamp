@@ -658,6 +658,15 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             // a framebuffer fetch's slot (compiler.cpp: lowerFbRead): the attachment it reads, at the level the pass draws
             const Attachment a = attachmentOf(pass, kt.fbTarget - 1u);
             if (a.texture == nullptr) {
+                // guamp (iPadOS 17.7 CoreAnimation): uber-shaders (fixed_frag_lph_cph) may keep an unreached [[color(1..2)]]
+                // framebuffer-fetch slot when the render pass only has color attachment 0. If the draw bound the queue's
+                // 1x1 null texture into that slot, sample zeroes instead of refusing the entire command buffer.
+                if (t < b.textures.size() && b.textures[t] != nullptr && ((b.nullMask >> t) & 1) != 0) {
+                    TexConst d = b.textures[t]->sampledDescriptor();
+                    memcpy(out->texWords[t], d.dword, sizeof d.dword);
+                    out->used.push_back(b.textures[t]);
+                    continue;
+                }
                 return refuse(why, name + " reads [[color(" + n(kt.fbTarget - 1u) + ")]] through framebuffer fetch and the pass has no colour attachment " +
                                        n(kt.fbTarget - 1u));
             }
@@ -2803,7 +2812,21 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                                              {&program.fs.k, &fsBindings, &fsWithNull, &fsb}}) {
         for (uint32_t i = 0; i < kMaxTextureSlots && i < k->numTextureSlots; i++) {
             const KernelTexture& kt = k->textures[i];
-            if (kt.kind != kTexSampled || kt.fbTarget != 0) continue;
+            if (kt.kind != kTexSampled) continue;
+            if (kt.fbTarget != 0) {
+                if (k != &program.fs.k || render::attachmentOf(pass, kt.fbTarget - 1u).texture != nullptr) continue;
+                if (null == nullptr && (null = queue_.nullTexture(&why)) == nullptr) {
+                    return fail(std::string("no null texture: ") + why);
+                }
+                if (*at != with) {
+                    *with = *given;
+                    *at = with;
+                }
+                if (with->textures.size() <= i) with->textures.resize(i + 1, nullptr);
+                with->textures[i] = null.get();
+                with->nullMask |= 1u << i;
+                continue;
+            }
             const bool unbound = i >= given->textures.size() || given->textures[i] == nullptr;
             const bool measured = nullFsTextures_ && k == &program.fs.k;   // (setNullFsTextures: what a draw costs without its reads)
             if (!kt.isNull && !unbound && !measured) continue;
@@ -3034,7 +3057,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         open_->written |= render::drawnAttachments(program, pass);
         for (uint32_t i = 0; i < kMaxTextureSlots && i < program.fs.k.numTextureSlots; i++) {
-            if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
+            const uint8_t ft = program.fs.k.textures[i].fbTarget;
+            if (ft != 0 && render::attachmentOf(pass, ft - 1u).texture != nullptr) open_->read |= 1u << (ft - 1u);
         }
     }
     open_->lastFetched = program.fs.fbRead != 0;

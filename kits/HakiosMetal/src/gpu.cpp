@@ -91,6 +91,22 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 
+std::unique_ptr<Bo> Gpu::importHostBo(void* pointer, uint64_t bytes, int* error) {
+    HakiosHostImport h{reinterpret_cast<uint64_t>(pointer), bytes, 0, 0};
+    if ((*error = t_->call(kHakiosHostImport, &h, sizeof(h))) != 0) {
+        return nullptr;
+    }
+    MsmGemInfo info{};
+    info.handle = h.handle;
+    info.info = kInfoGetIova;
+    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
+        DrmGemClose c{h.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+        return nullptr;
+    }
+    return std::unique_ptr<Bo>(new Bo(*this, h.handle, h.size, info.value, pointer));
+}
+
 void Gpu::disown(std::unique_ptr<Bo> bo) {
     if (bo == nullptr) return;
     if (bo->cpu_ != nullptr) {

@@ -41,6 +41,7 @@ struct BoEntry {
     uint64_t lastFence = 0;   // the newest submission naming it (64-bit), 0 if none
     uint32_t surface = 0;     // the IOSurface it imports, 0 for a buffer of its own
     bool closing = false;     // GEM_CLOSE asked, BoFree waiting for lastFence
+    bool hostOwned = false;   // caller-owned no-copy pages: gemClose waits for lastFence before returning
 };
 
 class NativeAdrenoTransport : public Transport {
@@ -95,6 +96,7 @@ public:
             return 0;
         case kSubmitQueueClose: return 0;
         case kHakiosSurface: return size == sizeof(HakiosSurface) ? surface(*static_cast<HakiosSurface*>(data)) : EINVAL;
+        case kHakiosHostImport: return size == sizeof(HakiosHostImport) ? importHost(*static_cast<HakiosHostImport*>(data)) : EINVAL;
         default: return ENOSYS;
         }
     }
@@ -309,7 +311,10 @@ private:
         auto it = bos_.find(handle);
         if (it == bos_.end() || it->second.closing) return ENOENT;
         unmapLocked(it->second);
-        if (retiredLocked(it->second.lastFence)) {
+        if (it->second.hostOwned && !retiredLocked(it->second.lastFence)) {
+            waitLocked(it->second.lastFence, p_->nowNs() + 1000000000ll);
+        }
+        if (it->second.hostOwned || retiredLocked(it->second.lastFence)) {
             freeLocked(it->second);
             bos_.erase(it);
         } else {
@@ -363,6 +368,25 @@ private:
 
     int waitFence(const MsmWaitFence& w) {
         return waitLocked(widen(w.fence), w.timeout.seconds * 1000000000ll + w.timeout.nanoseconds);
+    }
+
+    int importHost(HakiosHostImport& hi) {
+        if (!hostImport_) return ENOTSUP;
+        if (hi.address == 0 || (hi.address % kGpuPage) != 0 || hi.size == 0) return EINVAL;
+        const uint64_t mapBytes = (hi.size + kGpuPage - 1) & ~(kGpuPage - 1);
+        if (mapBytes == 0 || mapBytes > maxBo_) return EINVAL;
+        NativeAdrenoAbiBoImport imp{hi.address, mapBytes};
+        NativeAdrenoAbiBoAllocReply ir{};
+        const uint32_t r = p_->method(NativeAdrenoMethodBoImport, &imp, sizeof(imp), &ir, sizeof(ir));
+        if (r != 0) return errnoOf(r);
+        int error = 0;
+        const uint32_t h = mapNew(ir.handle, mapBytes, false, 0, &error);
+        if (h == 0) return error;
+        bos_[h].cpu = reinterpret_cast<void*>(uintptr_t(hi.address));
+        bos_[h].hostOwned = true;
+        hi.handle = h;
+        hi.size = mapBytes;
+        return 0;
     }
 
     int surface(HakiosSurface& s) {

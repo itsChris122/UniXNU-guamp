@@ -160,7 +160,7 @@ new file mode 100644
 index 0000000..a8e174b
 --- /dev/null
 +++ b/bridge/NativeMetalHakiosRuntime.cpp
-@@ -0,0 +1,3133 @@
+@@ -0,0 +1,3150 @@
 +/* SPDX-License-Identifier: MIT */
 +/* Clean-room nmb-hakios runtime backend: implements AdrenoMetal's NmbRuntimeOps C ABI
 + * (bridge/NativeMetalObjects.h + bridge/NativeMetalRuntime.h) on top of hakios-metal's
@@ -1182,16 +1182,33 @@ index 0000000..a8e174b
 +    return box_handle<NmbBuffer>(std::move(buf));
 +}
 +
-+NmbBuffer *hm_buffer_new_no_copy(NmbDevice *, void *, uint64_t, uint64_t) {
-+    set_error("hakios-metal does not support generic no-copy host buffers (IOSurfaces use texture_new_iosurface)");
-+    return nullptr;
++NmbBuffer *hm_buffer_new_no_copy_releasing(NmbDevice *d, void *pointer, uint64_t length, uint64_t options,
++                                           void (*release)(void *, void *, uint64_t), void *context) {
++    /* Per NativeMetalObjects.h: a refused call NEVER invokes the release callback. */
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev || !pointer || length == 0) {
++        set_error("null device/pointer or zero length for no-copy buffer");
++        return nullptr;
++    }
++    if (length > kMaxBufferLengthBytes) {
++        set_error("no-copy buffer length exceeds A610 maximum");
++        return nullptr;
++    }
++    hakios_metal_buffer *hb = hakios_metal_buffer_new_no_copy(dev->hm, pointer, length, release, context);
++    if (!hb) {
++        set_hm_error("hakios_metal_buffer_new_no_copy failed");
++        return nullptr;
++    }
++    auto buf = std::make_shared<HakiosBuffer>();
++    buf->dev = std::move(dev);
++    buf->hm = hb;
++    buf->requested_length = length;
++    buf->options = options;
++    return box_handle<NmbBuffer>(std::move(buf));
 +}
 +
-+NmbBuffer *hm_buffer_new_no_copy_releasing(NmbDevice *, void *, uint64_t, uint64_t,
-+                                           void (*)(void *, void *, uint64_t), void *) {
-+    /* Per NativeMetalObjects.h: a refused call NEVER invokes the release callback. */
-+    set_error("hakios-metal does not support generic no-copy host buffers (IOSurfaces use texture_new_iosurface)");
-+    return nullptr;
++NmbBuffer *hm_buffer_new_no_copy(NmbDevice *d, void *pointer, uint64_t length, uint64_t options) {
++    return hm_buffer_new_no_copy_releasing(d, pointer, length, options, nullptr, nullptr);
 +}
 +
 +void hm_buffer_release(NmbBuffer *b) { release_box<HakiosBuffer>(b); }
