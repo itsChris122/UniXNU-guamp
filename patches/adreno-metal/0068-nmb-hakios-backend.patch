@@ -1,0 +1,3809 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 11ed922..d8fe778 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -231,7 +231,7 @@ static id clientDevice(unsigned port) {
+             device = nil;
+             lastError = "exception";
+         }
+-        if (!device && !lastError[0]) lastError = nmb_last_error();
++        if (!device && !lastError[0]) lastError = native_bridge_metal_last_error();
+     }
+     if (!device) clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);
+     else clientReport(port);
+@@ -296,6 +296,16 @@ static void applyBoardTurnipDebug(unsigned port) {
+             setenv("NMB_WITHHOLD", what, 1);
+         CFRelease(withhold);
+     }
++    // Optional kernel-published hakios-metal switch (guamp-hmetal=1 -> NativeMetalHakios): only honored by backboardd.
++    if (CFTypeRef hmetal = copyProperty ? copyProperty(port, CFSTR("NativeMetalHakios"), kCFAllocatorDefault, 0) : nullptr) {
++        if (CFGetTypeID(hmetal) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef) hmetal)) {
++            setenv("GUAMP_HMETAL", "1", 0);
++        } else if (CFGetTypeID(hmetal) == CFStringGetTypeID()) {
++            char val[16];
++            if (CFStringGetCString((CFStringRef) hmetal, val, sizeof val, kCFStringEncodingUTF8)) setenv("GUAMP_HMETAL", val, 0);
++        }
++        CFRelease(hmetal);
++    }
+     CFTypeRef value = copyProperty ? copyProperty(port, CFSTR("NativeTurnipDebug"), kCFAllocatorDefault, 0) : nullptr;
+     if (!value) return;
+     char text[128];
+@@ -447,7 +457,7 @@ static id deviceForPort(unsigned port) {
+         if (!device) {
+             gpu->mark(0x68f2);
+             char text[64];
+-            snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());
++            snprintf(text, sizeof text, "PUB no device: %.40s", native_bridge_metal_last_error());
+             streamText(*gpu, text);
+             return nil;
+         }
+diff --git a/NativeBridgeMetalFrontend.h b/NativeBridgeMetalFrontend.h
+index 48c63dc..5b8d1ca 100644
+--- a/NativeBridgeMetalFrontend.h
++++ b/NativeBridgeMetalFrontend.h
+@@ -41,5 +41,9 @@ bool native_bridge_metal_work_stats(uint64_t out[10]);
+ size_t native_bridge_metal_benchmark(id device, const char *metallib, unsigned pairs, char *out, size_t size);
+ // Lets go of every held IOSurface import whose surface only the import still retains (also done at each command buffer's completion).
+ void native_bridge_metal_trim_surface_imports(void);
++// Last error string from the active runtime backend ("m2v" or "hakios").
++const char *native_bridge_metal_last_error(void);
++// Name of the active runtime backend ("m2v" by default; "hakios" only when backboardd opts in).
++const char *native_bridge_metal_backend_name(void);
+ }
+ #endif
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 79d99fe..bb25a24 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -43,7 +43,18 @@ static bool nbGuampDiag(const char *env) {
+  return fromBootArgs!=0;
+ }
+ #include "bridge/NativeMetalObjects.h"
++#include "bridge/NativeMetalRuntime.h"
+ #include "NativeBridgeMetalFrontend.h"
++
++static const NmbRuntimeOps *gOps = nullptr;
++static inline const NmbRuntimeOps *nmb_ops(void) {
++ if(!gOps)gOps=nmb_runtime_m2v_ops();
++ return gOps;
++}
++#include "bridge/NativeMetalRuntimeDispatch.h"
++
++extern "C" const char *native_bridge_metal_last_error(void) {return nmb_ops()->last_error();}
++extern "C" const char *native_bridge_metal_backend_name(void) {return nmb_ops()->backend_name;}
+ #include "GuampF0Perf.h"
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+@@ -3014,20 +3025,39 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  const uintptr_t start=planes?(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,plane):(uintptr_t)base;
+  const size_t row=planes?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface);
+  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+- const size_t bytes=(allocation+page-1)&~(page-1);
+- const uint64_t imported=nowUs();
+- NBBuffer *buffer=surfaceBuffer(surface,base,bytes);
+- gTimeCreate.add(imported);
+- if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  NBTexture *texture=nil;
+- if(planes>=2) {
+-  texture=textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row);
+- } else if(guamp_f0::shouldAugmentIosurfaceRenderTarget(gF0RtIosurfaceOn,planes,(uint64_t)d.pixelFormat,(uint64_t)d.usage)) {   // guamp 0066
+-  MTLTextureDescriptor *aug=[d copy];aug.usage=d.usage|MTLTextureUsageRenderTarget;
+-  texture=textureOnBuffer(buffer,aug,start-(uintptr_t)base,row,true);
+-  if(texture){gF0RtAugmented++;}else{gF0RtFallback++;texture=textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);}
++ if(nmb_ops()->texture_new_iosurface) {
++  NmbTextureDescriptor descriptor;
++  if(textureDescriptor(d,&descriptor)) {
++   const uint64_t chromaOffset=planes>=2 && (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1)>=(uintptr_t)base
++                                   ?(uint64_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1)-(uintptr_t)base):0;
++   const uint64_t chromaRow=planes>=2?IOSurfaceGetBytesPerRowOfPlane(surface,1):0;
++   const uint64_t imported=nowUs();
++   NmbTexture *handle=nmb_ops()->texture_new_iosurface(gDevice,IOSurfaceGetID(surface),plane,&descriptor,chromaOffset,chromaRow);
++   gTimeCreate.add(imported);
++   if(handle) {
++    texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++    texture.offset=start-(uintptr_t)base;texture.rowBytes=row;
++   } else {
++    NSString *why=lastError();
++    NBLOG(@"native-metal: hakios surface texture refused: %@",why);sendWhy("srfwhy",why);
++   }
++  }
+  } else {
+-  texture=textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
++  const size_t bytes=(allocation+page-1)&~(page-1);
++  const uint64_t imported=nowUs();
++  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);
++  gTimeCreate.add(imported);
++  if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
++  if(planes>=2) {
++   texture=textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row);
++  } else if(guamp_f0::shouldAugmentIosurfaceRenderTarget(gF0RtIosurfaceOn,planes,(uint64_t)d.pixelFormat,(uint64_t)d.usage)) {   // guamp 0066
++   MTLTextureDescriptor *aug=[d copy];aug.usage=d.usage|MTLTextureUsageRenderTarget;
++   texture=textureOnBuffer(buffer,aug,start-(uintptr_t)base,row,true);
++   if(texture){gF0RtAugmented++;}else{gF0RtFallback++;texture=textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);}
++  } else {
++   texture=textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
++  }
+  }
+  // Each kind of texture over a surface once in the journal ("T" lines): its size, format, usage and storage, the surface's pixel format,
+  // rows and allocation, and whether the runtime made it, so that its messages.log notices (a shadowed texture's copies) meet their surface.
+@@ -3313,7 +3343,27 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  } else if(cache){
+   unlink((std::string(cache)+"/gputrace.txt").c_str());unlink((std::string(cache)+"/draws.txt").c_str());
+  }
+- gDevice=nmb_device_open(loader,cache);
++ char bootArgs[1024]={};size_t bootArgsSize=sizeof bootArgs-1;
++ if(sysctlbyname("kern.bootargs",bootArgs,&bootArgsSize,nullptr,0)!=0)bootArgs[0]=0;
++ const NmbBackendKind chosen=nmb_runtime_select_backend(getprogname(),getenv("GUAMP_HMETAL"),bootArgs);
++ const NmbRuntimeOps *hakiosOps=chosen==NMB_BACKEND_HAKIOS?nmb_hakios_runtime_ops():nullptr;
++ if(hakiosOps) {
++  gOps=hakiosOps;
++  gDevice=gOps->device_open(loader,cache);
++  if(gDevice) {
++   NSLog(@"native-metal: runtime backend=hakios (backboardd opt-in)");
++  } else {
++   NBLOG(@"native-metal: hakios device refused: %s",gOps->last_error());
++   const char *strict=getenv("GUAMP_HMETAL_STRICT");
++   if(strict && strtoul(strict,nullptr,0)!=0)return nil;
++   NSLog(@"native-metal: falling back to m2v runtime backend");
++   gOps=nmb_runtime_m2v_ops();
++   gDevice=gOps->device_open(loader,cache);
++  }
++ } else {
++  gOps=nmb_runtime_m2v_ops();
++  gDevice=gOps->device_open(loader,cache);
++ }
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+  if(cache){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();gProfilePath=std::string(cache)+"/profile.txt";}
+  char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
+diff --git a/bridge/NativeMetalHakiosRuntime.cpp b/bridge/NativeMetalHakiosRuntime.cpp
+new file mode 100644
+index 0000000..a8e174b
+--- /dev/null
++++ b/bridge/NativeMetalHakiosRuntime.cpp
+@@ -0,0 +1,3025 @@
++/* SPDX-License-Identifier: MIT */
++/* Clean-room nmb-hakios runtime backend: implements AdrenoMetal's NmbRuntimeOps C ABI
++ * (bridge/NativeMetalObjects.h + bridge/NativeMetalRuntime.h) on top of hakios-metal's
++ * public C API (hakios-metal/hakios_metal.h) for the Moto G9 Play (guamp, Adreno 610).
++ *
++ * Targets the backboardd / CoreAnimation Metal subset (opt-in via GUAMP_HMETAL=1 or
++ * boot-arg guamp-hmetal=1 in backboardd only; all other processes stay on m2v).
++ */
++#ifndef NMB_RUNTIME_NO_M2V
++#define NMB_RUNTIME_NO_M2V 1
++#endif
++#ifndef NMB_WITH_HAKIOS_RUNTIME
++#define NMB_WITH_HAKIOS_RUNTIME 1
++#endif
++
++#include "NativeMetalHakiosRuntime.h"
++
++#include <hakios-metal/hakios_metal.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t kMaxBufferSlots = 31;
++constexpr uint32_t kMaxTextureSlots = 31;
++constexpr uint32_t kMaxSamplerSlots = 16;
++constexpr uint32_t kMaxColorAttachments = 8;
++constexpr size_t kTransientChunkBytes = 64u * 1024u;
++constexpr uint64_t kMaxBufferLengthBytes = 256ull * 1024ull * 1024ull;
++constexpr uint64_t kLinearRowAlignment = 64ull;
++
++thread_local std::string g_last_error;
++std::atomic<hakios_metal_device *(*)(void)> g_open_hook{nullptr};
++
++void set_error(std::string msg) { g_last_error = std::move(msg); }
++
++void set_hm_error(const char *fallback) {
++    const char *e = hakios_metal_error();
++    if (e && e[0] != '\0') {
++        g_last_error = e;
++    } else {
++        g_last_error = fallback ? fallback : "hakios-metal error";
++    }
++}
++
++size_t copy_cstr(const std::string &src, char *out, size_t size) {
++    if (out && size > 0) {
++        const size_t n = std::min(src.size(), size - 1);
++        if (n > 0) std::memcpy(out, src.data(), n);
++        out[n] = '\0';
++    }
++    return src.size();
++}
++
++bool env_flag(const char *name, bool default_val) {
++    const char *v = std::getenv(name);
++    if (!v || !v[0]) return default_val;
++    char *end = nullptr;
++    unsigned long parsed = std::strtoul(v, &end, 0);
++    if (end == v) return default_val;
++    return parsed != 0;
++}
++
++uint64_t now_us() {
++    using clock = std::chrono::steady_clock;
++    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clock::now().time_since_epoch()).count());
++}
++
++/* ---- Format classification & texture usage normalization ---------------------------------- */
++
++bool is_depth_or_stencil_format(uint64_t fmt) {
++    return fmt == 250 /* Depth16Unorm */ || fmt == 252 /* Depth32Float */ || fmt == 253 /* Stencil8 */ ||
++           fmt == 255 /* Depth24Unorm_Stencil8 */ || fmt == 260 /* Depth32Float_Stencil8 */;
++}
++
++bool is_ycbcr_format(uint64_t fmt) {
++    return fmt == 500 || fmt == 505 || (fmt >= 240 && fmt <= 241) || (fmt >= 500 && fmt <= 520);
++}
++
++bool is_compressed_format(uint64_t fmt) {
++    return (fmt >= 130 && fmt <= 153) || (fmt >= 160 && fmt <= 167) || (fmt >= 170 && fmt <= 183) || (fmt >= 186 && fmt <= 233);
++}
++
++bool format_permits_render_target(uint64_t fmt) {
++    if (fmt == 0 || is_depth_or_stencil_format(fmt) || is_ycbcr_format(fmt) || is_compressed_format(fmt)) return false;
++    return true;
++}
++
++/* hakios-metal only accepts usage bits 1 (ShaderRead), 2 (ShaderWrite), 4 (RenderTarget).
++ * CoreAnimation often passes 0 (Unknown) or sets PixelFormatView (0x10), and creates snapshot /
++ * shadow / IOSurface textures with ShaderRead alone before drawing or blitting into them.
++ * Strip unsupported Metal metadata bits and augment RenderTarget where the format permits. */
++uint32_t sanitize_texture_usage(uint64_t format, uint64_t type, uint64_t samples, uint64_t raw_usage, bool is_iosurface) {
++    uint32_t u = static_cast<uint32_t>(raw_usage & 0x7u);
++    if (is_ycbcr_format(format) || is_compressed_format(format)) {
++        return 1u; /* ShaderRead only */
++    }
++    if (is_depth_or_stencil_format(format)) {
++        return (u & 1u) | HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET;
++    }
++    if (samples > 1 || type == 4 /* 2DMultisample */) {
++        return (u & 1u) | HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET;
++    }
++    if (u == 0) u = 1u; /* MTLTextureUsageUnknown -> ShaderRead */
++    if ((type == 2 /* 2D */ || is_iosurface) && format_permits_render_target(format)) {
++        u |= HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET;
++    }
++    if (type == 5 /* Cube */ || type == 6 /* CubeArray */) {
++        u &= ~2u; /* hakios cube textures do not take ShaderWrite */
++        u |= 1u;
++    }
++    return u;
++}
++
++/* ---- Clean-room MTLB (thin + universal 0xCAFEBABE) bitcode slice extractor ---------------- */
++
++uint16_t rd_u16_le(const uint8_t *p) { return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8); }
++uint32_t rd_u32_le(const uint8_t *p) {
++    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
++           (static_cast<uint32_t>(p[3]) << 24);
++}
++uint32_t rd_u32_be(const uint8_t *p) {
++    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) |
++           static_cast<uint32_t>(p[3]);
++}
++uint64_t rd_u64_le(const uint8_t *p) {
++    return static_cast<uint64_t>(rd_u32_le(p)) | (static_cast<uint64_t>(rd_u32_le(p + 4)) << 32);
++}
++
++struct MtlbFuncSlice {
++    std::string name;
++    uint8_t type = 255;
++    size_t bc_offset = 0;
++    size_t bc_size = 0;
++};
++
++/* Unwrap optional 20-byte LLVM bitcode wrapper (0x0B17C0DE) inside [off, off + len). */
++void unwrap_bc_wrapper(const uint8_t *base, size_t total, size_t *off, size_t *len) {
++    if (*len >= 20 && *off <= total && *len <= total - *off) {
++        const uint8_t *p = base + *off;
++        if (rd_u32_le(p) == 0x0B17C0DEu) {
++            const uint32_t w_off = rd_u32_le(p + 8);
++            const uint32_t w_sz = rd_u32_le(p + 12);
++            if (w_off <= *len && w_sz <= *len - w_off && w_sz > 0) {
++                *off += w_off;
++                *len = w_sz;
++            }
++        }
++    }
++}
++
++void index_mtlb_slices(const std::vector<uint8_t> &raw, std::vector<MtlbFuncSlice> &out) {
++    out.clear();
++    if (raw.size() < 4) return;
++    size_t base_off = 0;
++    size_t slice_size = raw.size();
++
++    /* Universal fat metallib: 0xCAFEBABE big-endian */
++    if (rd_u32_be(raw.data()) == 0xCAFEBABEu && raw.size() >= 8) {
++        const uint32_t narch = rd_u32_be(raw.data() + 4);
++        size_t chosen_off = 0;
++        size_t chosen_sz = 0;
++        for (uint32_t i = 0; i < narch; ++i) {
++            const size_t rec = 8u + static_cast<size_t>(i) * 20u;
++            if (rec + 20u > raw.size()) break;
++            const uint32_t cputype = rd_u32_be(raw.data() + rec);
++            const uint32_t off = rd_u32_be(raw.data() + rec + 8);
++            const uint32_t sz = rd_u32_be(raw.data() + rec + 12);
++            if (off > raw.size() || sz > raw.size() - off || sz < 0x58) continue;
++            if (std::memcmp(raw.data() + off, "MTLB", 4) != 0) continue;
++            if (cputype == 0x01000013u /* AIR64 */) {
++                chosen_off = off;
++                chosen_sz = sz;
++                break;
++            }
++            if (chosen_sz == 0) {
++                chosen_off = off;
++                chosen_sz = sz;
++            }
++        }
++        if (chosen_sz == 0) return;
++        base_off = chosen_off;
++        slice_size = chosen_sz;
++    }
++
++    if (slice_size < 0x58 || std::memcmp(raw.data() + base_off, "MTLB", 4) != 0) return;
++    const uint8_t *m = raw.data() + base_off;
++    const uint64_t fn_off = rd_u64_le(m + 0x18);
++    const uint64_t fn_len = rd_u64_le(m + 0x20);
++    const uint64_t mod_off = rd_u64_le(m + 0x48);
++    const uint64_t mod_len = rd_u64_le(m + 0x50);
++    if (fn_off > slice_size || 4 > slice_size - fn_off) return;
++    if (fn_len > slice_size - fn_off - 4) return;
++    if (mod_off > slice_size || mod_len > slice_size - mod_off) return;
++
++    const uint32_t count = rd_u32_le(m + fn_off);
++    size_t pos = static_cast<size_t>(fn_off) + 4u;
++    const size_t list_end = pos + static_cast<size_t>(fn_len);
++
++    for (uint32_t i = 0; i < count && pos + 4 <= list_end; ++i) {
++        const uint32_t entry_sz = rd_u32_le(m + pos);
++        if (entry_sz < 4 || entry_sz > list_end - pos) break;
++        const size_t entry_end = pos + entry_sz;
++        size_t tpos = pos + 4;
++        MtlbFuncSlice fn{};
++        uint64_t rel_mod_off = 0;
++        uint64_t rel_mod_sz = 0;
++        bool has_offt = false;
++        bool has_mdsz = false;
++
++        while (tpos + 4 <= entry_end) {
++            const char *tag = reinterpret_cast<const char *>(m + tpos);
++            tpos += 4;
++            if (std::memcmp(tag, "ENDT", 4) == 0) break;
++            if (tpos + 2 > entry_end) break;
++            const uint16_t tlen = rd_u16_le(m + tpos);
++            tpos += 2;
++            if (tlen > entry_end - tpos) break;
++            const uint8_t *val = m + tpos;
++            if (std::memcmp(tag, "NAME", 4) == 0 && tlen > 0) {
++                size_t slen = tlen;
++                while (slen > 0 && val[slen - 1] == 0) --slen;
++                fn.name.assign(reinterpret_cast<const char *>(val), slen);
++            } else if (std::memcmp(tag, "TYPE", 4) == 0 && tlen >= 1) {
++                fn.type = val[0];
++            } else if (std::memcmp(tag, "OFFT", 4) == 0 && tlen >= 24) {
++                rel_mod_off = rd_u64_le(val + 16);
++                has_offt = true;
++            } else if (std::memcmp(tag, "MDSZ", 4) == 0 && tlen >= 8) {
++                rel_mod_sz = rd_u64_le(val);
++                has_mdsz = true;
++            }
++            tpos += tlen;
++        }
++        pos = entry_end;
++        if (!fn.name.empty() && has_offt && has_mdsz && rel_mod_off <= mod_len && rel_mod_sz <= mod_len - rel_mod_off) {
++            size_t abs_off = base_off + static_cast<size_t>(mod_off + rel_mod_off);
++            size_t abs_sz = static_cast<size_t>(rel_mod_sz);
++            unwrap_bc_wrapper(raw.data(), raw.size(), &abs_off, &abs_sz);
++            fn.bc_offset = abs_off;
++            fn.bc_size = abs_sz;
++            out.push_back(std::move(fn));
++        }
++    }
++}
++
++/* ---- Internal runtime object representations ---------------------------------------------- */
++
++struct HakiosDevice {
++    hakios_metal_device *hm = nullptr;
++    uint64_t chip_id = 0;
++    bool has_compiler = false;
++    bool gmem_enabled = false;
++    bool skip_refused = false;
++    bool deferred_queue = false;
++    std::string cache_dir;
++    std::string name;
++
++    std::atomic<uint64_t> pipelines_made{0};
++    std::atomic<uint64_t> pipelines_total_us{0};
++    std::atomic<uint64_t> pipelines_longest_us{0};
++    std::atomic<uint64_t> pipelines_failed{0};
++    std::atomic<uint64_t> textures_made{0};
++    std::atomic<uint64_t> textures_refused{0};
++    std::atomic<uint64_t> blit_copies{0};
++    std::atomic<uint64_t> render_passes{0};
++    std::atomic<uint64_t> render_draws{0};
++    std::atomic<uint64_t> compute_dispatches{0};
++
++    ~HakiosDevice() {
++        if (hm) hakios_metal_close(hm);
++    }
++};
++
++struct HakiosBuffer {
++    std::shared_ptr<HakiosDevice> dev;
++    hakios_metal_buffer *hm = nullptr;
++    uint64_t requested_length = 0;
++    uint64_t options = 0;
++    std::atomic<uint64_t> purgeable{2}; /* MTLPurgeableStateNonVolatile */
++
++    ~HakiosBuffer() {
++        if (hm) hakios_metal_buffer_free(hm);
++    }
++};
++
++struct HakiosTexture {
++    std::shared_ptr<HakiosDevice> dev;
++    hakios_metal_texture *hm = nullptr;
++    NmbTextureDescriptor desc{};
++    std::shared_ptr<HakiosBuffer> backing_buffer;
++    std::shared_ptr<HakiosTexture> parent_texture;
++    uint32_t iosurface_id = 0;
++    std::atomic<uint64_t> purgeable{2};
++
++    ~HakiosTexture() {
++        if (hm) hakios_metal_texture_free(hm);
++    }
++};
++
++struct HakiosLibrary {
++    std::shared_ptr<HakiosDevice> dev;
++    hakios_metal_library *hm = nullptr; /* null for bare AIR */
++    std::vector<uint8_t> raw_bytes;
++    bool is_bare_air = false;
++    struct FuncEntry {
++        std::string name;
++        uint64_t mtl_type = 0; /* Metal MTLFunctionType: 1=VS, 2=FS, 3=Kernel */
++        size_t bc_offset = 0;
++        size_t bc_size = 0;
++    };
++    std::vector<FuncEntry> functions;
++
++    ~HakiosLibrary() {
++        if (hm) hakios_metal_library_free(hm);
++    }
++};
++
++struct HakiosFunction {
++    std::shared_ptr<HakiosLibrary> lib;
++    std::string name;
++    uint64_t mtl_type = 0;
++    size_t bc_offset = 0;
++    size_t bc_size = 0;
++    bool specialized = false;
++    std::vector<hakios_metal_constant> constants;
++
++    const void *bitcode_ptr() const {
++        if (bc_size == 0 || bc_offset + bc_size > lib->raw_bytes.size()) return nullptr;
++        return lib->raw_bytes.data() + bc_offset;
++    }
++};
++
++struct HakiosComputePipeline {
++    std::shared_ptr<HakiosDevice> dev;
++    hakios_metal_kernel *hm = nullptr;
++    uint64_t max_threads = 512;
++    uint64_t exec_width = 64;
++
++    ~HakiosComputePipeline() {
++        if (hm) hakios_metal_kernel_free(hm);
++    }
++};
++
++struct HakiosRenderPipeline {
++    std::shared_ptr<HakiosDevice> dev;
++    hakios_metal_program *hm = nullptr;
++    uint64_t samples = 1;
++
++    ~HakiosRenderPipeline() {
++        if (hm) hakios_metal_program_free(hm);
++    }
++};
++
++struct HakiosSampler {
++    std::shared_ptr<HakiosDevice> dev;
++    hakios_metal_sampler *hm = nullptr;
++
++    ~HakiosSampler() {
++        if (hm) hakios_metal_sampler_free(hm);
++    }
++};
++
++struct HakiosDepthStencil {
++    NmbDepthStencilDescriptor desc{};
++};
++
++struct HakiosEvent {
++    bool shared = false;
++    std::mutex mu;
++    std::condition_variable cv;
++    uint64_t value = 0;
++    bool shutdown = false;
++
++    struct Waiter {
++        uint64_t target = 0;
++        void (*handler)(void *, uint64_t) = nullptr;
++        void *context = nullptr;
++    };
++    std::vector<Waiter> waiters;
++    std::thread notify_thread;
++    bool thread_started = false;
++
++    void start_thread_locked() {
++        if (thread_started) return;
++        thread_started = true;
++        notify_thread = std::thread([this] {
++            std::unique_lock<std::mutex> lk(mu);
++            for (;;) {
++                std::vector<Waiter> ready;
++                for (auto it = waiters.begin(); it != waiters.end();) {
++                    if (value >= it->target) {
++                        ready.push_back(*it);
++                        it = waiters.erase(it);
++                    } else {
++                        ++it;
++                    }
++                }
++                if (!ready.empty()) {
++                    const uint64_t cur = value;
++                    lk.unlock();
++                    for (const auto &w : ready) {
++                        if (w.handler) w.handler(w.context, cur);
++                    }
++                    lk.lock();
++                    continue;
++                }
++                if (shutdown && waiters.empty()) return;
++                cv.wait(lk);
++            }
++        });
++    }
++
++    ~HakiosEvent() {
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            shutdown = true;
++            waiters.clear();
++        }
++        cv.notify_all();
++        if (notify_thread.joinable()) notify_thread.join();
++    }
++};
++
++struct HakiosFence {
++    std::shared_ptr<HakiosDevice> dev;
++    std::atomic<uint64_t> generation{0};
++};
++
++struct HakiosQueue {
++    std::shared_ptr<HakiosDevice> dev;
++    hakios_metal_queue *hm = nullptr;
++
++    ~HakiosQueue() {
++        if (hm) hakios_metal_queue_free(hm);
++    }
++};
++
++struct TransientChunk {
++    hakios_metal_buffer *hm = nullptr;
++    uint8_t *contents = nullptr;
++    size_t capacity = 0;
++    size_t used = 0;
++
++    ~TransientChunk() {
++        if (hm) hakios_metal_buffer_free(hm);
++    }
++};
++
++struct HakiosCommandBuffer {
++    std::shared_ptr<HakiosQueue> queue;
++    hakios_metal_cb *hm = nullptr;
++
++    std::mutex mu;
++    std::condition_variable cv;
++    bool committed = false;
++    bool scheduled_done = false;
++    bool gpu_done = false;
++    bool completed_done = false;
++    std::thread::id callback_tid{};
++    double gpu_start_sec = 0.0;
++    double gpu_end_sec = 0.0;
++
++    struct Callback {
++        void (*fn)(void *) = nullptr;
++        void *ctx = nullptr;
++    };
++    std::vector<Callback> scheduled_handlers;
++    std::vector<Callback> completed_handlers;
++
++    std::vector<std::pair<std::shared_ptr<HakiosEvent>, uint64_t>> wait_events;
++    std::vector<std::pair<std::shared_ptr<HakiosEvent>, uint64_t>> signal_events;
++
++    std::unordered_set<const void *> used_buffers;
++    std::unordered_set<const void *> used_textures;
++    std::vector<std::shared_ptr<TransientChunk>> transient_chunks;
++    std::vector<std::shared_ptr<const void>> keep_alive;
++
++    ~HakiosCommandBuffer() {
++        if (hm) hakios_metal_cb_free(hm);
++    }
++
++    bool alloc_transient(const void *bytes, size_t length, hakios_metal_buffer **out_buf, uint64_t *out_off) {
++        const size_t alloc_len = std::max<size_t>(length, 16u);
++        const size_t aligned_len = (alloc_len + 63u) & ~size_t(63u);
++        std::shared_ptr<TransientChunk> chunk;
++        if (!transient_chunks.empty()) {
++            auto &back = transient_chunks.back();
++            if (back->capacity - back->used >= aligned_len) chunk = back;
++        }
++        if (!chunk) {
++            const size_t cap = std::max(kTransientChunkBytes, aligned_len);
++            hakios_metal_buffer *hb = hakios_metal_buffer_new(queue->dev->hm, cap);
++            if (!hb) {
++                set_hm_error("setBytes transient buffer allocation failed");
++                return false;
++            }
++            chunk = std::make_shared<TransientChunk>();
++            chunk->hm = hb;
++            chunk->contents = static_cast<uint8_t *>(hakios_metal_buffer_contents(hb));
++            chunk->capacity = cap;
++            chunk->used = 0;
++            transient_chunks.push_back(chunk);
++        }
++        const size_t off = chunk->used;
++        chunk->used += aligned_len;
++        if (chunk->contents && length > 0 && bytes) {
++            std::memcpy(chunk->contents + off, bytes, length);
++        } else if (chunk->contents && alloc_len > 0) {
++            std::memset(chunk->contents + off, 0, alloc_len);
++        }
++        *out_buf = chunk->hm;
++        *out_off = static_cast<uint64_t>(off);
++        return true;
++    }
++
++    void track_buffer(const HakiosBuffer *b) {
++        if (!b) return;
++        std::lock_guard<std::mutex> lk(mu);
++        used_buffers.insert(b);
++    }
++
++    void track_texture(const HakiosTexture *t) {
++        if (!t) return;
++        std::lock_guard<std::mutex> lk(mu);
++        used_textures.insert(t);
++        if (t->backing_buffer) used_buffers.insert(t->backing_buffer.get());
++        if (t->parent_texture) used_textures.insert(t->parent_texture.get());
++    }
++};
++
++enum class EncoderKind { Compute, Blit, Render };
++
++struct StageBindings {
++    hakios_metal_buffer *buffers[kMaxBufferSlots] = {};
++    uint64_t offsets[kMaxBufferSlots] = {};
++    uint32_t max_buffer = 0;
++
++    hakios_metal_texture *textures[kMaxTextureSlots] = {};
++    uint32_t max_texture = 0;
++
++    hakios_metal_sampler *samplers[kMaxSamplerSlots] = {};
++    uint32_t max_sampler = 0;
++};
++
++struct ResolveTarget {
++    std::shared_ptr<HakiosTexture> src;
++    uint32_t src_level = 0;
++    std::shared_ptr<HakiosTexture> dst;
++    uint32_t dst_level = 0;
++};
++
++struct HakiosEncoder {
++    EncoderKind kind = EncoderKind::Render;
++    std::shared_ptr<HakiosCommandBuffer> cb;
++    bool ended = false;
++
++    /* Compute state */
++    std::shared_ptr<HakiosComputePipeline> compute_pipeline;
++    StageBindings compute_bindings;
++
++    /* Render state */
++    struct hakios_metal_render_pass hm_pass {};
++    std::shared_ptr<HakiosRenderPipeline> render_pipeline;
++    std::shared_ptr<HakiosDepthStencil> depth_stencil;
++    StageBindings vs_bindings;
++    StageBindings fs_bindings;
++    bool vs_textures_dirty = false;
++    bool vs_textures_set = false;
++    bool has_viewport = false;
++    struct hakios_metal_viewport viewport {};
++    bool has_scissor = false;
++    struct hakios_metal_scissor scissor {};
++    uint64_t draw_count = 0;
++    std::unordered_set<uint64_t> visibility_offsets_used;
++    std::vector<ResolveTarget> resolves;
++    std::vector<std::shared_ptr<const void>> refs;
++};
++
++/* Opaque handle wrappers holding shared_ptr so handles can be released while in-flight. */
++template <typename T>
++struct HandleBox {
++    std::shared_ptr<T> ptr;
++};
++
++template <typename Opaque, typename Impl>
++Opaque *box_handle(std::shared_ptr<Impl> p) {
++    if (!p) return nullptr;
++    return reinterpret_cast<Opaque *>(new HandleBox<Impl>{std::move(p)});
++}
++
++template <typename Impl, typename Opaque>
++std::shared_ptr<Impl> unbox_shared(const Opaque *h) {
++    if (!h) return nullptr;
++    return reinterpret_cast<const HandleBox<Impl> *>(h)->ptr;
++}
++
++template <typename Impl, typename Opaque>
++Impl *unbox_raw(const Opaque *h) {
++    if (!h) return nullptr;
++    return reinterpret_cast<const HandleBox<Impl> *>(h)->ptr.get();
++}
++
++template <typename Impl, typename Opaque>
++void release_box(Opaque *h) {
++    delete reinterpret_cast<HandleBox<Impl> *>(h);
++}
++
++void update_longest_us(std::atomic<uint64_t> &longest, uint64_t v) {
++    uint64_t cur = longest.load(std::memory_order_relaxed);
++    while (v > cur && !longest.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
++    }
++}
++
++/* ---- C ABI implementations for NmbRuntimeOps ---------------------------------------------- */
++
++const char *hm_last_error(void) { return g_last_error.c_str(); }
++const void *hm_fixture_air(size_t *length) {
++    if (length) *length = 0;
++    set_error("hakios-metal runtime has no embedded m2v AIR fixture");
++    return nullptr;
++}
++const void *hm_function_constant_air(size_t *length) {
++    if (length) *length = 0;
++    set_error("hakios-metal runtime has no embedded m2v function-constant fixture");
++    return nullptr;
++}
++
++NmbDevice *hm_device_open(const char * /*loader*/, const char *cache) {
++    auto open_fn = g_open_hook.load(std::memory_order_acquire);
++    hakios_metal_device *hm = nullptr;
++    if (open_fn) {
++        hm = open_fn();
++    } else if (env_flag("GUAMP_HMETAL_FAKE", false)) {
++        hm = hakios_metal_open_fake();
++    } else {
++        hm = hakios_metal_open();
++    }
++    if (!hm) {
++        set_hm_error("hakios_metal_open failed");
++        return nullptr;
++    }
++    auto dev = std::make_shared<HakiosDevice>();
++    dev->hm = hm;
++    dev->chip_id = hakios_metal_gpu_id(hm);
++    dev->has_compiler = hakios_metal_has_compiler() != 0;
++    /* Phase F2 default for A610: sysmem (GMEM opt-in via GUAMP_HMETAL_GMEM=1). */
++    dev->gmem_enabled = env_flag("GUAMP_HMETAL_GMEM", false);
++    dev->skip_refused = env_flag("GUAMP_HMETAL_SKIP_REFUSED", false);
++    dev->deferred_queue = env_flag("GUAMP_HMETAL_DEFERRED", false);
++    if (cache) dev->cache_dir = cache;
++    char buf[96];
++    std::snprintf(buf, sizeof(buf), "Qualcomm Adreno 610 (HakiosMetal 0x%08llx)",
++                  static_cast<unsigned long long>(dev->chip_id));
++    dev->name = buf;
++    return box_handle<NmbDevice>(std::move(dev));
++}
++
++void hm_device_release(NmbDevice *d) { release_box<HakiosDevice>(d); }
++
++size_t hm_device_name(const NmbDevice *d, char *out, size_t size) {
++    auto *dev = unbox_raw<HakiosDevice>(d);
++    if (!dev) return 0;
++    return copy_cstr(dev->name, out, size);
++}
++
++uint64_t hm_device_max_buffer_length(const NmbDevice *d) {
++    return unbox_raw<HakiosDevice>(d) ? kMaxBufferLengthBytes : 0;
++}
++
++bool hm_device_work_stats(const NmbDevice *d, uint64_t out[10]) {
++    auto *dev = unbox_raw<HakiosDevice>(d);
++    if (!dev || !out) return false;
++    std::memset(out, 0, sizeof(uint64_t) * 10);
++    out[0] = dev->pipelines_made.load(std::memory_order_relaxed);
++    out[1] = dev->pipelines_total_us.load(std::memory_order_relaxed);
++    out[2] = dev->pipelines_longest_us.load(std::memory_order_relaxed);
++    out[4] = dev->pipelines_failed.load(std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_copy_census(uint64_t out[12]) {
++    if (!out) return false;
++    std::memset(out, 0, sizeof(uint64_t) * 12);
++    return true;
++}
++
++bool hm_phase_timings(uint64_t out[14]) {
++    if (!out) return false;
++    std::memset(out, 0, sizeof(uint64_t) * 14);
++    return true;
++}
++
++bool hm_device_memory_census(const NmbDevice *d, uint64_t out[14]) {
++    if (!unbox_raw<HakiosDevice>(d) || !out) return false;
++    std::memset(out, 0, sizeof(uint64_t) * 14);
++    return false;
++}
++
++const char *hm_runtime_build(void) { return "hakios-metal-a610-f2"; }
++
++bool hm_device_texture_counts(const NmbDevice *d, uint64_t out[8]) {
++    auto *dev = unbox_raw<HakiosDevice>(d);
++    if (!dev || !out) return false;
++    std::memset(out, 0, sizeof(uint64_t) * 8);
++    out[0] = dev->textures_made.load(std::memory_order_relaxed);
++    out[1] = dev->textures_refused.load(std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_device_partial_counts(const NmbDevice *d, uint64_t out[8]) {
++    if (!unbox_raw<HakiosDevice>(d) || !out) return false;
++    std::memset(out, 0, sizeof(uint64_t) * 8);
++    return false;
++}
++
++bool hm_no_copy_remaps(uint64_t out[2]) {
++    if (!out) return false;
++    out[0] = 0;
++    out[1] = 0;
++    return true;
++}
++
++bool hm_device_shader_cache_stats(const NmbDevice *d, struct NmbShaderCacheStats *out) {
++    if (!unbox_raw<HakiosDevice>(d) || !out) return false;
++    std::memset(out, 0, sizeof(*out));
++    return true;
++}
++
++size_t hm_last_warning(char *out, size_t size) {
++    if (out && size > 0) out[0] = '\0';
++    return 0;
++}
++
++bool hm_device_max_threads_per_threadgroup(const NmbDevice *d, uint64_t out[3]) {
++    if (!unbox_raw<HakiosDevice>(d) || !out) return false;
++    /* Adreno 610: 1 SP, max 512 threads per threadgroup */
++    out[0] = 512;
++    out[1] = 512;
++    out[2] = 64;
++    return true;
++}
++
++struct AnswerEntry {
++    const char *selector;
++    uint32_t kind;
++};
++
++constexpr AnswerEntry kAnswers[] = {
++    {"maxThreadgroupMemoryLength", NMB_ANSWER_COUNT},
++    {"argumentBuffersSupport", NMB_ANSWER_COUNT},
++    {"readWriteTextureSupport", NMB_ANSWER_COUNT},
++    {"maxColorAttachments", NMB_ANSWER_COUNT},
++    {"minConstantBufferAlignmentBytes", NMB_ANSWER_COUNT},
++    {"deviceLinearReadOnlyTextureAlignmentBytes", NMB_ANSWER_COUNT},
++    {"areRasterOrderGroupsSupported", NMB_ANSWER_FLAG},
++    {"supportsRasterOrderGroups", NMB_ANSWER_FLAG},
++    {"isDepth24Stencil8PixelFormatSupported", NMB_ANSWER_FLAG},
++    {"areProgrammableSamplePositionsSupported", NMB_ANSWER_FLAG},
++    {"supports32BitFloatFiltering", NMB_ANSWER_FLAG},
++    {"supportsMemorylessRenderTargets", NMB_ANSWER_FLAG},
++    {"supportsSamplerReductionMode", NMB_ANSWER_FLAG},
++    {"supportsYCBCRFormats12", NMB_ANSWER_FLAG},
++    {"supportsYCBCRPackedFormats12", NMB_ANSWER_FLAG},
++    {"supportsSIMDGroup", NMB_ANSWER_FLAG},
++    {"supportsExtendedXR10Formats", NMB_ANSWER_FLAG},
++    {"minimumLinearTextureAlignmentForPixelFormat:", NMB_ANSWER_COUNT_ARG},
++    {"supportsTextureSampleCount:", NMB_ANSWER_FLAG_ARG},
++    {"supportsVertexAmplificationCount:", NMB_ANSWER_FLAG_ARG},
++    {"supportsRasterizationRateMapWithLayerCount:", NMB_ANSWER_FLAG_ARG},
++    {"supportsFamily:", NMB_ANSWER_FLAG_ARG},
++    {"supportsPrimitiveType:", NMB_ANSWER_FLAG_ARG},
++    {"supportsTextureWriteRoundingMode:", NMB_ANSWER_FLAG_ARG},
++};
++
++const char *hm_device_answer_selector(size_t index, uint32_t *kind) {
++    constexpr size_t kCount = sizeof(kAnswers) / sizeof(kAnswers[0]);
++    if (index >= kCount) return nullptr;
++    if (kind) *kind = kAnswers[index].kind;
++    return kAnswers[index].selector;
++}
++
++bool hm_device_answer(const NmbDevice *d, const char *selector, uint64_t arg, uint64_t *out) {
++    if (!unbox_raw<HakiosDevice>(d) || !selector || !out) {
++        set_error("null device, selector or out pointer");
++        return false;
++    }
++    const std::string_view s(selector);
++    if (s == "maxThreadgroupMemoryLength") { *out = 16384; return true; }
++    if (s == "argumentBuffersSupport") { *out = 0; return true; }
++    if (s == "readWriteTextureSupport") { *out = 1; return true; }
++    if (s == "maxColorAttachments") { *out = kMaxColorAttachments; return true; }
++    if (s == "minConstantBufferAlignmentBytes") { *out = 64; return true; }
++    if (s == "deviceLinearReadOnlyTextureAlignmentBytes") { *out = kLinearRowAlignment; return true; }
++    if (s == "areRasterOrderGroupsSupported" || s == "supportsRasterOrderGroups") { *out = 0; return true; }
++    if (s == "isDepth24Stencil8PixelFormatSupported") { *out = 0; return true; }
++    if (s == "areProgrammableSamplePositionsSupported") { *out = 0; return true; }
++    if (s == "supports32BitFloatFiltering") { *out = 1; return true; }
++    if (s == "supportsMemorylessRenderTargets") { *out = 1; return true; }
++    if (s == "supportsSamplerReductionMode") { *out = 0; return true; }
++    if (s == "supportsYCBCRFormats12" || s == "supportsYCBCRPackedFormats12") { *out = 0; return true; }
++    if (s == "supportsSIMDGroup") { *out = 1; return true; }
++    if (s == "supportsExtendedXR10Formats") { *out = 0; return true; }
++    if (s == "minimumLinearTextureAlignmentForPixelFormat:") {
++        if (arg == 0) {
++            set_error("invalid pixel format 0");
++            return false;
++        }
++        *out = kLinearRowAlignment;
++        return true;
++    }
++    if (s == "supportsTextureSampleCount:") {
++        *out = (arg == 1 || arg == 2 || arg == 4) ? 1 : 0;
++        return true;
++    }
++    if (s == "supportsVertexAmplificationCount:") {
++        *out = (arg == 1) ? 1 : 0;
++        return true;
++    }
++    if (s == "supportsRasterizationRateMapWithLayerCount:") {
++        *out = 0;
++        return true;
++    }
++    if (s == "supportsFamily:") {
++        /* Target families matching NativeMetalObjects.rs (Apple1..3 + Common1..2). */
++        const bool ok = (arg == 1001 || arg == 1002 || arg == 1003 || arg == 3001 || arg == 3002);
++        *out = ok ? 1 : 0;
++        return true;
++    }
++    if (s == "supportsPrimitiveType:") {
++        *out = (arg <= 4) ? 1 : 0;
++        return true;
++    }
++    if (s == "supportsTextureWriteRoundingMode:") {
++        *out = (arg == 0) ? 1 : 0;
++        return true;
++    }
++    set_error(std::string(selector) + " is not answered by hakios-metal");
++    return false;
++}
++
++size_t hm_device_vendor_name(const NmbDevice *d, char *out, size_t size) {
++    if (!unbox_raw<HakiosDevice>(d)) return 0;
++    return copy_cstr("Qualcomm", out, size);
++}
++
++size_t hm_device_family_waivers(const NmbDevice *d, char *out, size_t size) {
++    if (!unbox_raw<HakiosDevice>(d)) return 0;
++    return copy_cstr("HakiosMetal A610: sysmem default, no UBWC, 16 VS inputs, no MTLHeap/BinaryArchive", out, size);
++}
++
++uint64_t hm_device_linear_bytes_per_row(const NmbDevice *d, uint64_t format, uint64_t width) {
++    if (!unbox_raw<HakiosDevice>(d) || width == 0) {
++        set_error("invalid device or zero width");
++        return 0;
++    }
++    unsigned bw = 1, bh = 1, bpp = 0;
++    if (!hakios_metal_format_block(static_cast<unsigned>(format), &bw, &bh, &bpp) || bw == 0 || bpp == 0) {
++        set_hm_error("unsupported pixel format for linear row calculation");
++        return 0;
++    }
++    const uint64_t blocks = (width + bw - 1) / bw;
++    const uint64_t raw_row = blocks * bpp;
++    return (raw_row + kLinearRowAlignment - 1) & ~(kLinearRowAlignment - 1);
++}
++
++/* ---- BinaryArchive (intentionally unsupported for backboardd) ----------------------------- */
++
++NmbBinaryArchive *hm_binary_archive_new(NmbDevice *, const char *) {
++    set_error("hakios-metal does not support MTLBinaryArchive");
++    return nullptr;
++}
++void hm_binary_archive_release(NmbBinaryArchive *) {}
++bool hm_binary_archive_serialize(NmbBinaryArchive *, const char *) {
++    set_error("hakios-metal does not support MTLBinaryArchive");
++    return false;
++}
++bool hm_binary_archive_add_render(NmbBinaryArchive *, const struct NmbRenderPipelineDescriptor *) {
++    set_error("hakios-metal does not support MTLBinaryArchive");
++    return false;
++}
++bool hm_binary_archive_add_compute(NmbBinaryArchive *, NmbFunction *) {
++    set_error("hakios-metal does not support MTLBinaryArchive");
++    return false;
++}
++bool hm_binary_archive_add_compute_descriptor(NmbBinaryArchive *, const struct NmbComputePipelineDescriptor *) {
++    set_error("hakios-metal does not support MTLBinaryArchive");
++    return false;
++}
++
++/* ---- Buffers ------------------------------------------------------------------------------ */
++
++NmbBuffer *hm_buffer_new(NmbDevice *d, uint64_t length, uint64_t options, const void *bytes) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev) {
++        set_error("null device");
++        return nullptr;
++    }
++    if (length > kMaxBufferLengthBytes) {
++        set_error("buffer length exceeds A610 maximum");
++        return nullptr;
++    }
++    const uint64_t alloc_len = length > 0 ? length : 16ull;
++    hakios_metal_buffer *hb = hakios_metal_buffer_new(dev->hm, alloc_len);
++    if (!hb) {
++        set_hm_error("hakios_metal_buffer_new failed");
++        return nullptr;
++    }
++    void *dst = hakios_metal_buffer_contents(hb);
++    if (dst) {
++        if (bytes && length > 0) {
++            std::memcpy(dst, bytes, static_cast<size_t>(length));
++        } else {
++            std::memset(dst, 0, static_cast<size_t>(alloc_len));
++        }
++    }
++    auto buf = std::make_shared<HakiosBuffer>();
++    buf->dev = std::move(dev);
++    buf->hm = hb;
++    buf->requested_length = length;
++    buf->options = options;
++    return box_handle<NmbBuffer>(std::move(buf));
++}
++
++NmbBuffer *hm_buffer_new_no_copy(NmbDevice *, void *, uint64_t, uint64_t) {
++    set_error("hakios-metal does not support generic no-copy host buffers (IOSurfaces use texture_new_iosurface)");
++    return nullptr;
++}
++
++NmbBuffer *hm_buffer_new_no_copy_releasing(NmbDevice *, void *, uint64_t, uint64_t,
++                                           void (*)(void *, void *, uint64_t), void *) {
++    /* Per NativeMetalObjects.h: a refused call NEVER invokes the release callback. */
++    set_error("hakios-metal does not support generic no-copy host buffers (IOSurfaces use texture_new_iosurface)");
++    return nullptr;
++}
++
++void hm_buffer_release(NmbBuffer *b) { release_box<HakiosBuffer>(b); }
++
++void *hm_buffer_contents(const NmbBuffer *b) {
++    auto *buf = unbox_raw<HakiosBuffer>(b);
++    return buf && buf->hm ? hakios_metal_buffer_contents(buf->hm) : nullptr;
++}
++
++uint64_t hm_buffer_length(const NmbBuffer *b) {
++    auto *buf = unbox_raw<HakiosBuffer>(b);
++    if (!buf) return 0;
++    return buf->requested_length;
++}
++
++uint64_t hm_buffer_gpu_address(const NmbBuffer *b) {
++    auto *buf = unbox_raw<HakiosBuffer>(b);
++    return buf && buf->hm ? hakios_metal_buffer_gpu_address(buf->hm) : 0;
++}
++
++uint64_t hm_buffer_set_purgeable_state(const NmbBuffer *b, uint64_t state) {
++    auto *buf = unbox_raw<HakiosBuffer>(b);
++    if (!buf) return 0;
++    /* MTLPurgeableState: KeepCurrent=1, NonVolatile=2, Volatile=3, Empty=4 */
++    if (state == 1) return buf->purgeable.load(std::memory_order_relaxed);
++    if (state >= 2 && state <= 4) {
++        buf->purgeable.store(state, std::memory_order_relaxed);
++        return state;
++    }
++    set_error("invalid purgeable state");
++    return 0;
++}
++
++/* ---- Heaps (intentionally unsupported for backboardd) ------------------------------------- */
++
++NmbHeap *hm_heap_new(NmbDevice *, uint64_t, uint64_t, uint64_t) {
++    set_error("hakios-metal does not support MTLHeap");
++    return nullptr;
++}
++void hm_heap_release(NmbHeap *) {}
++uint64_t hm_heap_size(const NmbHeap *) { return 0; }
++uint64_t hm_heap_used_size(const NmbHeap *) { return 0; }
++uint64_t hm_heap_allocated_size(const NmbHeap *) { return 0; }
++uint64_t hm_heap_max_available_size(const NmbHeap *, uint64_t) { return 0; }
++uint64_t hm_heap_set_purgeable_state(const NmbHeap *, uint64_t) { return 0; }
++NmbBuffer *hm_heap_new_buffer(const NmbHeap *, uint64_t, uint64_t, uint64_t) {
++    set_error("hakios-metal does not support MTLHeap");
++    return nullptr;
++}
++NmbTexture *hm_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t) {
++    set_error("hakios-metal does not support MTLHeap");
++    return nullptr;
++}
++
++/* ---- Textures (2D, levels, MSAA, 3D/array/cube, buffer-backed, view, IOSurface) ----------- */
++
++static NmbTextureDescriptor fill_actual_desc(const NmbTextureDescriptor &asked, hakios_metal_texture *ht, uint32_t sanitized_usage) {
++    NmbTextureDescriptor out = asked;
++    out.type = hakios_metal_texture_type(ht);
++    out.format = hakios_metal_texture_format(ht);
++    out.width = hakios_metal_texture_width(ht);
++    out.height = hakios_metal_texture_height(ht);
++    out.levels = hakios_metal_texture_levels(ht);
++    out.samples = hakios_metal_texture_samples(ht);
++    const unsigned d = hakios_metal_texture_depth(ht);
++    if (out.type == 7 /* 3D */) {
++        out.depth = d;
++        out.array_length = 1;
++    } else if (out.type == 1 /* 1DArray */ || out.type == 3 /* 2DArray */) {
++        out.depth = 1;
++        out.array_length = d;
++    } else if (out.type == 5 /* Cube */) {
++        out.depth = 1;
++        out.array_length = 1;
++    } else if (out.type == 6 /* CubeArray */) {
++        out.depth = 1;
++        out.array_length = d >= 6 ? d / 6 : 1;
++    } else {
++        out.depth = 1;
++        out.array_length = 1;
++    }
++    out.usage = sanitized_usage;
++    return out;
++}
++
++NmbTexture *hm_texture_new(NmbDevice *d, const struct NmbTextureDescriptor *desc) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev || !desc) {
++        set_error("null device or texture descriptor");
++        return nullptr;
++    }
++    const unsigned type = static_cast<unsigned>(desc->type);
++    const unsigned fmt = static_cast<unsigned>(desc->format);
++    const unsigned w = static_cast<unsigned>(desc->width);
++    const unsigned h = static_cast<unsigned>(desc->height);
++    const unsigned levels = desc->levels > 0 ? static_cast<unsigned>(desc->levels) : 1u;
++    const unsigned samples = desc->samples > 0 ? static_cast<unsigned>(desc->samples) : 1u;
++    const uint32_t usage = sanitize_texture_usage(desc->format, desc->type, samples, desc->usage, false);
++
++    hakios_metal_texture *ht = nullptr;
++    if (type == 4 /* 2DMultisample */ || (type == 2 && samples > 1)) {
++        ht = hakios_metal_texture_new_multisample(dev->hm, fmt, w, h, samples, usage);
++    } else if (type == 7 /* 3D */) {
++        const unsigned depth = desc->depth > 0 ? static_cast<unsigned>(desc->depth) : 1u;
++        ht = hakios_metal_texture_new_3d(dev->hm, fmt, w, h, depth, usage);
++    } else if (type == 1 /* 1DArray */ || type == 3 /* 2DArray */) {
++        const unsigned layers = desc->array_length > 0 ? static_cast<unsigned>(desc->array_length) : 1u;
++        ht = levels > 1 ? hakios_metal_texture_new_layered(dev->hm, type, fmt, w, h, layers, levels, usage)
++                        : hakios_metal_texture_new_layers(dev->hm, type, fmt, w, h, layers, usage);
++    } else if (type == 5 /* Cube */) {
++        ht = levels > 1 ? hakios_metal_texture_new_layered(dev->hm, type, fmt, w, h, 6u, levels, usage)
++                        : hakios_metal_texture_new_cube(dev->hm, fmt, w, usage);
++    } else if (type == 6 /* CubeArray */) {
++        const unsigned faces = (desc->array_length > 0 ? static_cast<unsigned>(desc->array_length) : 1u) * 6u;
++        ht = levels > 1 ? hakios_metal_texture_new_layered(dev->hm, type, fmt, w, h, faces, levels, usage)
++                        : hakios_metal_texture_new_layers(dev->hm, type, fmt, w, h, faces, usage);
++    } else {
++        /* 1D (0) or 2D (2) */
++        ht = levels > 1 ? hakios_metal_texture_new_levels(dev->hm, type, fmt, w, h, levels, usage)
++                        : hakios_metal_texture_new(dev->hm, type, fmt, w, h, usage);
++    }
++
++    if (!ht) {
++        dev->textures_refused.fetch_add(1, std::memory_order_relaxed);
++        set_hm_error("hakios_metal_texture_new failed");
++        return nullptr;
++    }
++    dev->textures_made.fetch_add(1, std::memory_order_relaxed);
++    auto tex = std::make_shared<HakiosTexture>();
++    tex->dev = std::move(dev);
++    tex->hm = ht;
++    tex->desc = fill_actual_desc(*desc, ht, usage);
++    return box_handle<NmbTexture>(std::move(tex));
++}
++
++NmbTexture *hm_texture_new_iosurface(NmbDevice *d, uint32_t surface_id, uint64_t plane,
++                                     const struct NmbTextureDescriptor *desc, uint64_t chroma_offset,
++                                     uint64_t chroma_bytes_per_row) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev || !desc || surface_id == 0) {
++        set_error("null device/descriptor or zero IOSurface ID");
++        return nullptr;
++    }
++    const unsigned fmt = static_cast<unsigned>(desc->format);
++    const unsigned w = static_cast<unsigned>(desc->width);
++    const unsigned h = static_cast<unsigned>(desc->height);
++    /* Augment RenderTarget usage for IOSurface / snapshot textures where the format permits. */
++    const uint32_t usage = sanitize_texture_usage(desc->format, desc->type ? desc->type : 2u, 1u, desc->usage, true);
++
++    hakios_metal_texture *ht = nullptr;
++    if (fmt == 500 /* YCbCr8_420_2P */ || chroma_bytes_per_row > 0) {
++        ht = hakios_metal_texture_new_iosurface2(dev->hm, surface_id, static_cast<unsigned>(plane), fmt, w, h, usage,
++                                                 chroma_offset, static_cast<unsigned>(chroma_bytes_per_row));
++    } else {
++        ht = hakios_metal_texture_new_iosurface(dev->hm, surface_id, static_cast<unsigned>(plane), fmt, w, h, usage);
++    }
++    if (!ht) {
++        dev->textures_refused.fetch_add(1, std::memory_order_relaxed);
++        set_hm_error("hakios_metal_texture_new_iosurface failed");
++        return nullptr;
++    }
++    dev->textures_made.fetch_add(1, std::memory_order_relaxed);
++    auto tex = std::make_shared<HakiosTexture>();
++    tex->dev = std::move(dev);
++    tex->hm = ht;
++    tex->iosurface_id = surface_id;
++    tex->desc = fill_actual_desc(*desc, ht, usage);
++    return box_handle<NmbTexture>(std::move(tex));
++}
++
++NmbTexture *hm_texture_new_on_buffer(NmbBuffer *b, const struct NmbTextureDescriptor *desc, uint64_t offset,
++                                     uint64_t bytes_per_row, bool iosurface) {
++    auto buf = unbox_shared<HakiosBuffer>(b);
++    if (!buf || !desc) {
++        set_error("null buffer or texture descriptor");
++        return nullptr;
++    }
++    const unsigned type = static_cast<unsigned>(desc->type ? desc->type : 2u);
++    const unsigned fmt = static_cast<unsigned>(desc->format);
++    const unsigned w = static_cast<unsigned>(desc->width);
++    const unsigned h = static_cast<unsigned>(desc->height);
++    const uint32_t usage = sanitize_texture_usage(desc->format, type, 1u, desc->usage, iosurface);
++
++    hakios_metal_texture *ht =
++        hakios_metal_texture_new_buffer(buf->hm, type, fmt, w, h, usage, offset, bytes_per_row);
++    if (!ht) {
++        buf->dev->textures_refused.fetch_add(1, std::memory_order_relaxed);
++        set_hm_error("hakios_metal_texture_new_buffer failed");
++        return nullptr;
++    }
++    buf->dev->textures_made.fetch_add(1, std::memory_order_relaxed);
++    auto tex = std::make_shared<HakiosTexture>();
++    tex->dev = buf->dev;
++    tex->hm = ht;
++    tex->backing_buffer = std::move(buf);
++    tex->desc = fill_actual_desc(*desc, ht, usage);
++    return box_handle<NmbTexture>(std::move(tex));
++}
++
++NmbTexture *hm_texture_new_on_surface(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t, uint64_t, uint32_t,
++                                      uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
++    set_error("hakios-metal imports multi-plane IOSurfaces via texture_new_iosurface (surface ID), not buffer import");
++    return nullptr;
++}
++
++NmbTexture *hm_texture_new_linear(NmbBuffer *b, const struct NmbTextureDescriptor *desc, uint64_t offset,
++                                  uint64_t bytes_per_row, uint64_t /*bytes_per_image*/) {
++    return hm_texture_new_on_buffer(b, desc, offset, bytes_per_row, false);
++}
++
++NmbTexture *hm_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64_t levels[2],
++                                const uint64_t slices[2], bool whole) {
++    auto parent = unbox_shared<HakiosTexture>(t);
++    if (!parent) {
++        set_error("null parent texture");
++        return nullptr;
++    }
++    const unsigned fmt = static_cast<unsigned>(format);
++    const unsigned view_type = whole ? static_cast<unsigned>(parent->desc.type) : static_cast<unsigned>(kind);
++    const unsigned base_level = whole ? 0u : static_cast<unsigned>(levels ? levels[0] : 0u);
++    const unsigned num_levels =
++        whole ? static_cast<unsigned>(parent->desc.levels) : static_cast<unsigned>(levels ? levels[1] : 1u);
++    const unsigned base_slice = whole ? 0u : static_cast<unsigned>(slices ? slices[0] : 0u);
++    const unsigned parent_slices = hakios_metal_texture_depth(parent->hm);
++    const unsigned num_slices = whole ? parent_slices : static_cast<unsigned>(slices ? slices[1] : 1u);
++
++    hakios_metal_texture *ht =
++        hakios_metal_texture_new_view(parent->hm, fmt, view_type, base_level, num_levels, base_slice, num_slices);
++    if (!ht) {
++        parent->dev->textures_refused.fetch_add(1, std::memory_order_relaxed);
++        set_hm_error("hakios_metal_texture_new_view failed");
++        return nullptr;
++    }
++    parent->dev->textures_made.fetch_add(1, std::memory_order_relaxed);
++    auto tex = std::make_shared<HakiosTexture>();
++    tex->dev = parent->dev;
++    tex->hm = ht;
++    tex->backing_buffer = parent->backing_buffer;
++    tex->iosurface_id = parent->iosurface_id;
++    tex->desc = fill_actual_desc(parent->desc, ht, static_cast<uint32_t>(parent->desc.usage));
++    tex->parent_texture = std::move(parent);
++    return box_handle<NmbTexture>(std::move(tex));
++}
++
++uint64_t hm_texture_set_purgeable_state(const NmbTexture *t, uint64_t state) {
++    auto *tex = unbox_raw<HakiosTexture>(t);
++    if (!tex) return 0;
++    if (state == 1) return tex->purgeable.load(std::memory_order_relaxed);
++    if (state >= 2 && state <= 4) {
++        tex->purgeable.store(state, std::memory_order_relaxed);
++        return state;
++    }
++    set_error("invalid texture purgeable state");
++    return 0;
++}
++
++void hm_texture_release(NmbTexture *t) { release_box<HakiosTexture>(t); }
++
++void hm_texture_describe(const NmbTexture *t, struct NmbTextureDescriptor *out) {
++    auto *tex = unbox_raw<HakiosTexture>(t);
++    if (!tex || !out) return;
++    *out = tex->desc;
++}
++
++bool hm_texture_replace(NmbTexture *t, const uint64_t region[6], uint64_t level, uint64_t slice, const void *bytes,
++                        uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t /*length*/) {
++    auto *tex = unbox_raw<HakiosTexture>(t);
++    if (!tex || !region || !bytes) {
++        set_error("null texture, region or bytes");
++        return false;
++    }
++    const unsigned x = static_cast<unsigned>(region[0]);
++    const unsigned y = static_cast<unsigned>(region[1]);
++    const unsigned z = static_cast<unsigned>(region[2]);
++    const unsigned w = static_cast<unsigned>(region[3]);
++    const unsigned h = static_cast<unsigned>(region[4]);
++    const unsigned d = static_cast<unsigned>(region[5]);
++    int rc = 0;
++    const bool sliced = (tex->desc.type == 1 || tex->desc.type == 3 || tex->desc.type == 5 || tex->desc.type == 6 ||
++                         tex->desc.type == 7 || slice > 0 || z > 0 || d > 1);
++    if (sliced) {
++        const unsigned slice_z = (tex->desc.type == 7) ? z : static_cast<unsigned>(slice);
++        rc = hakios_metal_texture_replace_3d(tex->hm, static_cast<unsigned>(level), x, y, slice_z, w, h, d > 0 ? d : 1u,
++                                             bytes, bytes_per_row, bytes_per_image);
++    } else if (level > 0) {
++        rc = hakios_metal_texture_replace_level(tex->hm, static_cast<unsigned>(level), x, y, w, h, bytes, bytes_per_row);
++    } else {
++        rc = hakios_metal_texture_replace(tex->hm, x, y, w, h, bytes, bytes_per_row);
++    }
++    if (rc != 0) {
++        set_hm_error("hakios_metal_texture_replace failed");
++        return false;
++    }
++    return true;
++}
++
++bool hm_texture_get_bytes(const NmbTexture *t, void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image,
++                          uint64_t /*length*/, const uint64_t region[6], uint64_t level, uint64_t slice) {
++    auto *tex = unbox_raw<HakiosTexture>(t);
++    if (!tex || !region || !bytes) {
++        set_error("null texture, region or bytes");
++        return false;
++    }
++    const unsigned x = static_cast<unsigned>(region[0]);
++    const unsigned y = static_cast<unsigned>(region[1]);
++    const unsigned z = static_cast<unsigned>(region[2]);
++    const unsigned w = static_cast<unsigned>(region[3]);
++    const unsigned h = static_cast<unsigned>(region[4]);
++    const unsigned d = static_cast<unsigned>(region[5]);
++    int rc = 0;
++    const bool sliced = (tex->desc.type == 1 || tex->desc.type == 3 || tex->desc.type == 5 || tex->desc.type == 6 ||
++                         tex->desc.type == 7 || slice > 0 || z > 0 || d > 1);
++    if (sliced) {
++        const unsigned slice_z = (tex->desc.type == 7) ? z : static_cast<unsigned>(slice);
++        rc = hakios_metal_texture_read_3d(tex->hm, static_cast<unsigned>(level), x, y, slice_z, w, h, d > 0 ? d : 1u,
++                                          bytes, bytes_per_row, bytes_per_image);
++    } else if (level > 0) {
++        rc = hakios_metal_texture_read_level(tex->hm, static_cast<unsigned>(level), x, y, w, h, bytes, bytes_per_row);
++    } else {
++        rc = hakios_metal_texture_read(tex->hm, x, y, w, h, bytes, bytes_per_row);
++    }
++    if (rc != 0) {
++        set_hm_error("hakios_metal_texture_read failed");
++        return false;
++    }
++    return true;
++}
++
++/* ---- Libraries, Functions & Function Constants -------------------------------------------- */
++
++NmbLibrary *hm_library_new(NmbDevice *d, const void *bytes, size_t length, bool air) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev || !bytes || length == 0) {
++        set_error("null device or empty library bytes");
++        return nullptr;
++    }
++    auto lib = std::make_shared<HakiosLibrary>();
++    lib->dev = std::move(dev);
++    lib->raw_bytes.assign(static_cast<const uint8_t *>(bytes), static_cast<const uint8_t *>(bytes) + length);
++    lib->is_bare_air = air;
++
++    if (air) {
++        size_t off = 0, sz = lib->raw_bytes.size();
++        unwrap_bc_wrapper(lib->raw_bytes.data(), lib->raw_bytes.size(), &off, &sz);
++        lib->functions.push_back(HakiosLibrary::FuncEntry{"air_main", 3 /* Kernel */, off, sz});
++        return box_handle<NmbLibrary>(std::move(lib));
++    }
++
++    hakios_metal_library *hl = hakios_metal_library_open(lib->raw_bytes.data(), lib->raw_bytes.size());
++    if (!hl) {
++        set_hm_error("hakios_metal_library_open failed");
++        return nullptr;
++    }
++    lib->hm = hl;
++
++    std::vector<MtlbFuncSlice> slices;
++    index_mtlb_slices(lib->raw_bytes, slices);
++
++    const unsigned count = hakios_metal_library_count(hl);
++    lib->functions.reserve(count);
++    for (unsigned i = 0; i < count; ++i) {
++        const char *name = hakios_metal_library_name(hl, i);
++        const int htype = hakios_metal_library_type(hl, i);
++        HakiosLibrary::FuncEntry fe;
++        fe.name = name ? name : "";
++        /* hakios_metal_function_type: 0=Vertex, 1=Fragment, 2=Kernel -> MTLFunctionType is +1. */
++        fe.mtl_type = (htype >= 0 && htype <= 2) ? static_cast<uint64_t>(htype + 1) : 0ull;
++        for (const auto &s : slices) {
++            if (s.name == fe.name) {
++                fe.bc_offset = s.bc_offset;
++                fe.bc_size = s.bc_size;
++                break;
++            }
++        }
++        lib->functions.push_back(std::move(fe));
++    }
++    return box_handle<NmbLibrary>(std::move(lib));
++}
++
++void hm_library_release(NmbLibrary *l) { release_box<HakiosLibrary>(l); }
++
++uint32_t hm_library_function_count(const NmbLibrary *l) {
++    auto *lib = unbox_raw<HakiosLibrary>(l);
++    return lib ? static_cast<uint32_t>(lib->functions.size()) : 0u;
++}
++
++size_t hm_library_function_name(const NmbLibrary *l, uint32_t index, char *out, size_t size) {
++    auto *lib = unbox_raw<HakiosLibrary>(l);
++    if (!lib || index >= lib->functions.size()) return 0;
++    return copy_cstr(lib->functions[index].name, out, size);
++}
++
++static const HakiosLibrary::FuncEntry *find_func_entry(const HakiosLibrary &lib, const char *name) {
++    if (!name) return nullptr;
++    for (const auto &f : lib.functions) {
++        if (f.name == name) return &f;
++    }
++    if (lib.is_bare_air && !lib.functions.empty()) {
++        return &lib.functions[0];
++    }
++    return nullptr;
++}
++
++NmbFunction *hm_function_new(NmbLibrary *l, const char *name) {
++    auto lib = unbox_shared<HakiosLibrary>(l);
++    if (!lib || !name) {
++        set_error("null library or function name");
++        return nullptr;
++    }
++    const auto *fe = find_func_entry(*lib, name);
++    if (!fe) {
++        set_error(std::string("function not found in metallib: ") + name);
++        return nullptr;
++    }
++    auto fn = std::make_shared<HakiosFunction>();
++    fn->lib = std::move(lib);
++    fn->name = name;
++    fn->mtl_type = fe->mtl_type;
++    fn->bc_offset = fe->bc_offset;
++    fn->bc_size = fe->bc_size;
++    return box_handle<NmbFunction>(std::move(fn));
++}
++
++NmbFunction *hm_function_new_specialized(NmbLibrary *l, const char *name, const struct NmbConstant *constants,
++                                         uint32_t count) {
++    auto lib = unbox_shared<HakiosLibrary>(l);
++    if (!lib || !name) {
++        set_error("null library or function name");
++        return nullptr;
++    }
++    const auto *fe = find_func_entry(*lib, name);
++    if (!fe) {
++        set_error(std::string("function not found in metallib: ") + name);
++        return nullptr;
++    }
++    std::vector<hakios_metal_constant> hconsts;
++    hconsts.reserve(count);
++    for (uint32_t i = 0; i < count; ++i) {
++        const NmbConstant &c = constants[i];
++        if (c.name && c.name[0] != '\0') {
++            set_error(std::string("named function constant not supported by hakios-metal: ") + c.name);
++            return nullptr;
++        }
++        if (c.length > 8) {
++            set_error("function constant larger than 64 bits not supported by hakios_metal_constant");
++            return nullptr;
++        }
++        uint64_t bits = 0;
++        if (c.bytes && c.length > 0) {
++            std::memcpy(&bits, c.bytes, static_cast<size_t>(c.length));
++        }
++        if (c.type == 53 /* MTLDataTypeBool */) {
++            bits = (bits & 0xffull) ? 1ull : 0ull;
++        }
++        hconsts.push_back(hakios_metal_constant{static_cast<unsigned>(c.index), bits});
++    }
++    auto fn = std::make_shared<HakiosFunction>();
++    fn->lib = std::move(lib);
++    fn->name = name;
++    fn->mtl_type = fe->mtl_type;
++    fn->bc_offset = fe->bc_offset;
++    fn->bc_size = fe->bc_size;
++    fn->specialized = true;
++    fn->constants = std::move(hconsts);
++    return box_handle<NmbFunction>(std::move(fn));
++}
++
++NmbFunction *hm_function_new_zero_constants(NmbLibrary *l, const char *name) {
++    return hm_function_new_specialized(l, name, nullptr, 0);
++}
++
++void hm_function_release(NmbFunction *f) { release_box<HakiosFunction>(f); }
++
++uint64_t hm_function_type(const NmbFunction *f) {
++    auto *fn = unbox_raw<HakiosFunction>(f);
++    return fn ? fn->mtl_type : 0ull;
++}
++
++/* ---- Compute & Render Pipelines ----------------------------------------------------------- */
++
++NmbComputePipeline *hm_compute_pipeline_new(NmbDevice *d, NmbFunction *f) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    auto fn = unbox_shared<HakiosFunction>(f);
++    if (!dev || !fn) {
++        set_error("null device or compute function");
++        return nullptr;
++    }
++    const uint64_t t0 = now_us();
++    hakios_metal_kernel *k = nullptr;
++    const void *bc = fn->bitcode_ptr();
++    if (bc && (fn->specialized || fn->lib->is_bare_air || !fn->lib->hm)) {
++        k = hakios_metal_kernel_compile_bitcode_constants(bc, fn->bc_size,
++                                                          fn->constants.empty() ? nullptr : fn->constants.data(),
++                                                          static_cast<unsigned>(fn->constants.size()));
++    } else if (fn->specialized && !bc) {
++        dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++        set_error("specialized compute function requires bitcode slice in metallib");
++        return nullptr;
++    } else if (fn->lib->hm) {
++        k = hakios_metal_kernel_compile(fn->lib->hm, fn->name.c_str());
++    } else {
++        dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++        set_error("no bitcode or metallib backing for compute function");
++        return nullptr;
++    }
++    const uint64_t elapsed = now_us() - t0;
++    if (!k) {
++        dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++        set_hm_error("hakios_metal_kernel_compile failed");
++        return nullptr;
++    }
++    dev->pipelines_made.fetch_add(1, std::memory_order_relaxed);
++    dev->pipelines_total_us.fetch_add(elapsed, std::memory_order_relaxed);
++    update_longest_us(dev->pipelines_longest_us, elapsed);
++
++    auto pipe = std::make_shared<HakiosComputePipeline>();
++    pipe->dev = std::move(dev);
++    pipe->hm = k;
++    const unsigned mt = hakios_metal_kernel_max_threads(k);
++    const unsigned ew = hakios_metal_kernel_execution_width(k);
++    pipe->max_threads = mt > 0 ? mt : 512u;
++    pipe->exec_width = ew > 0 ? ew : 64u;
++    return box_handle<NmbComputePipeline>(std::move(pipe));
++}
++
++NmbComputePipeline *hm_compute_pipeline_new_with_options(NmbDevice *d, NmbFunction *f,
++                                                         const struct NmbPipelineOptions * /*opts*/) {
++    return hm_compute_pipeline_new(d, f);
++}
++
++NmbComputePipeline *hm_compute_pipeline_new_with_descriptor(NmbDevice *d,
++                                                            const struct NmbComputePipelineDescriptor *desc,
++                                                            const struct NmbPipelineOptions * /*opts*/) {
++    if (!desc || !desc->function) {
++        set_error("null compute pipeline descriptor or function");
++        return nullptr;
++    }
++    if (desc->linked_count > 0 || desc->private_linked_count > 0) {
++        set_error("hakios-metal does not support linked/visible compute functions");
++        return nullptr;
++    }
++    return hm_compute_pipeline_new(d, desc->function);
++}
++
++void hm_compute_pipeline_release(NmbComputePipeline *p) { release_box<HakiosComputePipeline>(p); }
++
++uint64_t hm_compute_pipeline_max_threads(const NmbComputePipeline *p) {
++    auto *pipe = unbox_raw<HakiosComputePipeline>(p);
++    return pipe ? pipe->max_threads : 0;
++}
++
++uint64_t hm_compute_pipeline_execution_width(const NmbComputePipeline *p) {
++    auto *pipe = unbox_raw<HakiosComputePipeline>(p);
++    return pipe ? pipe->exec_width : 0;
++}
++
++NmbRenderPipeline *hm_render_pipeline_new(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev || !desc || !desc->vertex) {
++        set_error("null device, render pipeline descriptor or vertex function");
++        return nullptr;
++    }
++    auto vs = unbox_shared<HakiosFunction>(desc->vertex);
++    auto fs = desc->fragment ? unbox_shared<HakiosFunction>(desc->fragment) : nullptr;
++    if (!vs) {
++        set_error("invalid vertex function");
++        return nullptr;
++    }
++
++    unsigned color_fmt = 0;
++    for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
++        if (desc->colors[i].format != 0) {
++            color_fmt = static_cast<unsigned>(desc->colors[i].format);
++            break;
++        }
++    }
++
++    const uint64_t t0 = now_us();
++    hakios_metal_program *prog = nullptr;
++    const void *vs_bc = vs->bitcode_ptr();
++    const void *fs_bc = fs ? fs->bitcode_ptr() : nullptr;
++    const bool need_bc_path = !fs || vs->specialized || (fs && fs->specialized) || vs->lib->is_bare_air ||
++                              (fs && fs->lib->is_bare_air) || !vs->lib->hm || (fs && !fs->lib->hm);
++
++    if (need_bc_path) {
++        if (!vs_bc || (fs && !fs_bc)) {
++            dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++            set_error("specialized/depth-only render pipeline requires bitcode slices");
++            return nullptr;
++        }
++        prog = hakios_metal_program_new_bitcode_constants(
++            vs_bc, vs->bc_size, vs->constants.empty() ? nullptr : vs->constants.data(),
++            static_cast<unsigned>(vs->constants.size()), fs ? fs_bc : nullptr, fs ? fs->bc_size : 0,
++            (fs && !fs->constants.empty()) ? fs->constants.data() : nullptr,
++            fs ? static_cast<unsigned>(fs->constants.size()) : 0u, color_fmt);
++    } else {
++        prog = hakios_metal_program_new(vs->lib->hm, vs->name.c_str(), fs->lib->hm, fs->name.c_str(), color_fmt);
++    }
++
++    const uint64_t elapsed = now_us() - t0;
++    if (!prog) {
++        dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++        set_hm_error("hakios_metal_program_new failed");
++        return nullptr;
++    }
++
++    if (desc->vertex_inputs != 0) {
++        for (unsigned i = 0; i < 31; ++i) {
++            const auto &a = desc->attributes[i];
++            if (a.format != 0) {
++                if (hakios_metal_program_set_vertex_attribute(prog, i, static_cast<unsigned>(a.format),
++                                                              static_cast<unsigned>(a.offset),
++                                                              static_cast<unsigned>(a.buffer)) != 0) {
++                    set_hm_error("hakios_metal_program_set_vertex_attribute failed");
++                    hakios_metal_program_free(prog);
++                    dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++                    return nullptr;
++                }
++            }
++        }
++        for (unsigned i = 0; i < 31; ++i) {
++            const auto &l = desc->layouts[i];
++            if (l.stride != 0 || l.step_function != 0) {
++                if (hakios_metal_program_set_vertex_layout(prog, i, static_cast<unsigned>(l.stride),
++                                                           static_cast<unsigned>(l.step_function),
++                                                           static_cast<unsigned>(l.step_rate)) != 0) {
++                    set_hm_error("hakios_metal_program_set_vertex_layout failed");
++                    hakios_metal_program_free(prog);
++                    dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++                    return nullptr;
++                }
++            }
++        }
++    }
++
++    for (unsigned i = 0; i < kMaxColorAttachments; ++i) {
++        const auto &c = desc->colors[i];
++        if (c.format == 0 && i > 0) continue;
++        if (c.format != 0) {
++            if (hakios_metal_program_set_blend_at(
++                    prog, i, c.blending != 0 ? 1 : 0, static_cast<unsigned>(c.rgb_operation),
++                    static_cast<unsigned>(c.alpha_operation), static_cast<unsigned>(c.source_rgb),
++                    static_cast<unsigned>(c.destination_rgb), static_cast<unsigned>(c.source_alpha),
++                    static_cast<unsigned>(c.destination_alpha), static_cast<unsigned>(c.write_mask)) != 0) {
++                set_hm_error("hakios_metal_program_set_blend_at failed");
++                hakios_metal_program_free(prog);
++                dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++                return nullptr;
++            }
++        }
++    }
++
++    const unsigned samples = desc->samples > 0 ? static_cast<unsigned>(desc->samples) : 1u;
++    if (samples > 1) {
++        if (hakios_metal_program_set_samples(prog, samples) != 0) {
++            set_hm_error("hakios_metal_program_set_samples failed");
++            hakios_metal_program_free(prog);
++            dev->pipelines_failed.fetch_add(1, std::memory_order_relaxed);
++            return nullptr;
++        }
++    }
++
++    dev->pipelines_made.fetch_add(1, std::memory_order_relaxed);
++    dev->pipelines_total_us.fetch_add(elapsed, std::memory_order_relaxed);
++    update_longest_us(dev->pipelines_longest_us, elapsed);
++
++    auto pipe = std::make_shared<HakiosRenderPipeline>();
++    pipe->dev = std::move(dev);
++    pipe->hm = prog;
++    pipe->samples = samples;
++    return box_handle<NmbRenderPipeline>(std::move(pipe));
++}
++
++NmbRenderPipeline *hm_render_pipeline_new_with_options(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc,
++                                                       const struct NmbPipelineOptions * /*opts*/) {
++    return hm_render_pipeline_new(d, desc);
++}
++
++void hm_render_pipeline_release(NmbRenderPipeline *p) { release_box<HakiosRenderPipeline>(p); }
++
++/* ---- Samplers & DepthStencil -------------------------------------------------------------- */
++
++NmbSampler *hm_sampler_new(NmbDevice *d, const struct NmbSamplerDescriptor *desc) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev || !desc) {
++        set_error("null device or sampler descriptor");
++        return nullptr;
++    }
++    struct hakios_metal_sampler_desc sd {};
++    sd.min_filter = static_cast<unsigned>(desc->min_filter);
++    sd.mag_filter = static_cast<unsigned>(desc->mag_filter);
++    sd.mip_filter = static_cast<unsigned>(desc->mip_filter);
++    sd.s_address = static_cast<unsigned>(desc->s_address);
++    sd.t_address = static_cast<unsigned>(desc->t_address);
++    sd.r_address = static_cast<unsigned>(desc->r_address);
++    sd.normalized_coordinates = desc->normalized != 0 ? 1 : 0;
++    sd.lod_min_clamp = desc->lod_min;
++    sd.lod_max_clamp = desc->lod_max;
++    sd.max_anisotropy = desc->max_anisotropy > 0 ? static_cast<unsigned>(desc->max_anisotropy) : 1u;
++    sd.compare_function = static_cast<unsigned>(desc->compare);
++    sd.border_color = static_cast<unsigned>(desc->border_color);
++
++    hakios_metal_sampler *hs = hakios_metal_sampler_new(dev->hm, &sd);
++    if (!hs) {
++        set_hm_error("hakios_metal_sampler_new failed");
++        return nullptr;
++    }
++    auto samp = std::make_shared<HakiosSampler>();
++    samp->dev = std::move(dev);
++    samp->hm = hs;
++    return box_handle<NmbSampler>(std::move(samp));
++}
++
++void hm_sampler_release(NmbSampler *s) { release_box<HakiosSampler>(s); }
++
++NmbDepthStencil *hm_depth_stencil_new(NmbDevice *d, const struct NmbDepthStencilDescriptor *desc) {
++    if (!unbox_raw<HakiosDevice>(d) || !desc) {
++        set_error("null device or depth/stencil descriptor");
++        return nullptr;
++    }
++    auto ds = std::make_shared<HakiosDepthStencil>();
++    ds->desc = *desc;
++    return box_handle<NmbDepthStencil>(std::move(ds));
++}
++
++void hm_depth_stencil_release(NmbDepthStencil *ds) { release_box<HakiosDepthStencil>(ds); }
++
++/* ---- Events & Fences ---------------------------------------------------------------------- */
++
++NmbEvent *hm_event_new(NmbDevice *d, bool shared) {
++    if (!unbox_raw<HakiosDevice>(d)) {
++        set_error("null device");
++        return nullptr;
++    }
++    auto ev = std::make_shared<HakiosEvent>();
++    ev->shared = shared;
++    return box_handle<NmbEvent>(std::move(ev));
++}
++
++void hm_event_release(NmbEvent *e) { release_box<HakiosEvent>(e); }
++
++uint64_t hm_shared_event_value(const NmbEvent *e) {
++    auto *ev = unbox_raw<HakiosEvent>(e);
++    if (!ev) return 0;
++    std::lock_guard<std::mutex> lk(ev->mu);
++    return ev->value;
++}
++
++bool hm_shared_event_set_value(NmbEvent *e, uint64_t value) {
++    auto *ev = unbox_raw<HakiosEvent>(e);
++    if (!ev) {
++        set_error("null event");
++        return false;
++    }
++    {
++        std::lock_guard<std::mutex> lk(ev->mu);
++        if (value > ev->value) ev->value = value;
++    }
++    ev->cv.notify_all();
++    return true;
++}
++
++bool hm_shared_event_wait(NmbEvent *e, uint64_t value, uint64_t timeout_ms) {
++    auto *ev = unbox_raw<HakiosEvent>(e);
++    if (!ev) return false;
++    std::unique_lock<std::mutex> lk(ev->mu);
++    if (ev->value >= value) return true;
++    if (timeout_ms == 0) {
++        ev->cv.wait(lk, [&] { return ev->value >= value || ev->shutdown; });
++        return ev->value >= value;
++    }
++    return ev->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
++                           [&] { return ev->value >= value || ev->shutdown; }) &&
++           ev->value >= value;
++}
++
++bool hm_shared_event_notify(NmbEvent *e, uint64_t value, void (*handler)(void *, uint64_t), void *context) {
++    auto *ev = unbox_raw<HakiosEvent>(e);
++    if (!ev || !handler) {
++        set_error("null event or handler");
++        return false;
++    }
++    uint64_t immediate_val = 0;
++    bool fire_now = false;
++    {
++        std::lock_guard<std::mutex> lk(ev->mu);
++        if (ev->value >= value) {
++            immediate_val = ev->value;
++            fire_now = true;
++        } else {
++            ev->waiters.push_back(HakiosEvent::Waiter{value, handler, context});
++            ev->start_thread_locked();
++        }
++    }
++    if (fire_now) {
++        handler(context, immediate_val);
++    } else {
++        ev->cv.notify_all();
++    }
++    return true;
++}
++
++NmbFence *hm_fence_new(NmbDevice *d) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev) {
++        set_error("null device");
++        return nullptr;
++    }
++    auto f = std::make_shared<HakiosFence>();
++    f->dev = std::move(dev);
++    return box_handle<NmbFence>(std::move(f));
++}
++
++void hm_fence_release(NmbFence *f) { release_box<HakiosFence>(f); }
++
++bool hm_encoder_update_fence(NmbEncoder *e, NmbFence *f, uint64_t /*stages*/) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto *fence = unbox_raw<HakiosFence>(f);
++    if (!enc || !fence || enc->ended) {
++        set_error("invalid encoder or fence");
++        return false;
++    }
++    fence->generation.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_encoder_wait_fence(NmbEncoder *e, NmbFence *f, uint64_t /*stages*/) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto *fence = unbox_raw<HakiosFence>(f);
++    if (!enc || !fence || enc->ended) {
++        set_error("invalid encoder or fence");
++        return false;
++    }
++    /* Single ordered A610 ring serializes passes/dispatches in commit order. */
++    (void)fence->generation.load(std::memory_order_relaxed);
++    return true;
++}
++
++/* ---- CommandQueue & CommandBuffer --------------------------------------------------------- */
++
++NmbQueue *hm_queue_new(NmbDevice *d) {
++    auto dev = unbox_shared<HakiosDevice>(d);
++    if (!dev) {
++        set_error("null device");
++        return nullptr;
++    }
++    hakios_metal_queue *hq = hakios_metal_queue_new(dev->hm);
++    if (!hq) {
++        set_hm_error("hakios_metal_queue_new failed");
++        return nullptr;
++    }
++    if (dev->deferred_queue) {
++        hakios_metal_queue_set_deferred(hq, 1);
++    }
++    auto q = std::make_shared<HakiosQueue>();
++    q->dev = std::move(dev);
++    q->hm = hq;
++    return box_handle<NmbQueue>(std::move(q));
++}
++
++void hm_queue_release(NmbQueue *q) { release_box<HakiosQueue>(q); }
++
++NmbCommandBuffer *hm_command_buffer_new(NmbQueue *q) {
++    auto queue = unbox_shared<HakiosQueue>(q);
++    if (!queue) {
++        set_error("null command queue");
++        return nullptr;
++    }
++    hakios_metal_cb *hcb = hakios_metal_cb_new(queue->hm);
++    if (!hcb) {
++        set_hm_error("hakios_metal_cb_new failed");
++        return nullptr;
++    }
++    /* A610 Phase F2 default: sysmem unless GUAMP_HMETAL_GMEM=1. */
++    hakios_metal_cb_set_gmem(hcb, queue->dev->gmem_enabled ? 1 : 0);
++    if (queue->dev->skip_refused) {
++        hakios_metal_cb_skip_refused(hcb, 1);
++    }
++    auto cb = std::make_shared<HakiosCommandBuffer>();
++    cb->queue = std::move(queue);
++    cb->hm = hcb;
++    return box_handle<NmbCommandBuffer>(std::move(cb));
++}
++
++void hm_command_buffer_release(NmbCommandBuffer *c) { release_box<HakiosCommandBuffer>(c); }
++
++int hm_command_buffer_uses_buffer(const NmbCommandBuffer *c, const NmbBuffer *b) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    auto *buf = unbox_raw<HakiosBuffer>(b);
++    if (!cb || !buf) return 0;
++    std::lock_guard<std::mutex> lk(cb->mu);
++    if (cb->gpu_done) return 0;
++    return cb->used_buffers.count(buf) ? 1 : 0;
++}
++
++int hm_command_buffer_uses_texture(const NmbCommandBuffer *c, const NmbTexture *t) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    auto *tex = unbox_raw<HakiosTexture>(t);
++    if (!cb || !tex) return 0;
++    std::lock_guard<std::mutex> lk(cb->mu);
++    if (cb->gpu_done) return 0;
++    if (cb->used_textures.count(tex)) return 1;
++    if (tex->backing_buffer && cb->used_buffers.count(tex->backing_buffer.get())) return 1;
++    if (tex->parent_texture && cb->used_textures.count(tex->parent_texture.get())) return 1;
++    return 0;
++}
++
++bool hm_command_buffer_on_completed(NmbCommandBuffer *c, void (*handler)(void *), void *context) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    if (!cb || !handler) {
++        set_error("null command buffer or completion handler");
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(cb->mu);
++    if (cb->committed) {
++        set_error("cannot add completed handler after commit");
++        return false;
++    }
++    cb->completed_handlers.push_back({handler, context});
++    return true;
++}
++
++bool hm_command_buffer_on_scheduled(NmbCommandBuffer *c, void (*handler)(void *), void *context) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    if (!cb || !handler) {
++        set_error("null command buffer or scheduled handler");
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(cb->mu);
++    if (cb->committed) {
++        set_error("cannot add scheduled handler after commit");
++        return false;
++    }
++    cb->scheduled_handlers.push_back({handler, context});
++    return true;
++}
++
++bool hm_command_buffer_signal_event(NmbCommandBuffer *c, NmbEvent *e, uint64_t value) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    auto ev = unbox_shared<HakiosEvent>(e);
++    if (!cb || !ev) {
++        set_error("null command buffer or event");
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(cb->mu);
++    if (cb->committed) {
++        set_error("cannot encode signal event after commit");
++        return false;
++    }
++    cb->signal_events.emplace_back(std::move(ev), value);
++    return true;
++}
++
++bool hm_command_buffer_wait_event(NmbCommandBuffer *c, NmbEvent *e, uint64_t value) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    auto ev = unbox_shared<HakiosEvent>(e);
++    if (!cb || !ev) {
++        set_error("null command buffer or event");
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(cb->mu);
++    if (cb->committed) {
++        set_error("cannot encode wait event after commit");
++        return false;
++    }
++    cb->wait_events.emplace_back(std::move(ev), value);
++    return true;
++}
++
++static void on_hakios_cb_completed(hakios_metal_cb *hcb, void *context) {
++    std::unique_ptr<std::shared_ptr<HakiosCommandBuffer>> holder(
++        static_cast<std::shared_ptr<HakiosCommandBuffer> *>(context));
++    std::shared_ptr<HakiosCommandBuffer> cb = *holder;
++
++    const int64_t gpu_ns = hakios_metal_cb_gpu_nanoseconds(hcb);
++    std::vector<HakiosCommandBuffer::Callback> handlers;
++    std::vector<std::pair<std::shared_ptr<HakiosEvent>, uint64_t>> signals;
++    {
++        std::lock_guard<std::mutex> lk(cb->mu);
++        if (gpu_ns > 0) {
++            cb->gpu_start_sec = 1.0;
++            cb->gpu_end_sec = 1.0 + static_cast<double>(gpu_ns) * 1e-9;
++        }
++        signals = std::move(cb->signal_events);
++        handlers = std::move(cb->completed_handlers);
++        cb->gpu_done = true;
++        cb->callback_tid = std::this_thread::get_id();
++    }
++
++    for (auto &sig : signals) {
++        {
++            std::lock_guard<std::mutex> lk(sig.first->mu);
++            if (sig.second > sig.first->value) sig.first->value = sig.second;
++        }
++        sig.first->cv.notify_all();
++    }
++    for (const auto &h : handlers) {
++        if (h.fn) h.fn(h.ctx);
++    }
++
++    {
++        std::lock_guard<std::mutex> lk(cb->mu);
++        cb->callback_tid = std::thread::id{};
++        cb->completed_done = true;
++    }
++    cb->cv.notify_all();
++}
++
++bool hm_command_buffer_commit(NmbCommandBuffer *c) {
++    auto cb = unbox_shared<HakiosCommandBuffer>(c);
++    if (!cb) {
++        set_error("null command buffer");
++        return false;
++    }
++    std::vector<std::pair<std::shared_ptr<HakiosEvent>, uint64_t>> waits;
++    std::vector<HakiosCommandBuffer::Callback> sched_handlers;
++    {
++        std::lock_guard<std::mutex> lk(cb->mu);
++        if (cb->committed) {
++            set_error("command buffer committed twice");
++            return false;
++        }
++        cb->committed = true;
++        waits = std::move(cb->wait_events);
++        sched_handlers = std::move(cb->scheduled_handlers);
++    }
++
++    for (auto &w : waits) {
++        std::unique_lock<std::mutex> lk(w.first->mu);
++        w.first->cv.wait(lk, [&] { return w.first->value >= w.second || w.first->shutdown; });
++    }
++
++    /* Fire scheduled handlers before submitting completion callback, preserving Metal order. */
++    for (const auto &h : sched_handlers) {
++        if (h.fn) h.fn(h.ctx);
++    }
++    {
++        std::lock_guard<std::mutex> lk(cb->mu);
++        cb->scheduled_done = true;
++    }
++    cb->cv.notify_all();
++
++    /* Hold a strong shared_ptr reference across the async hakios completion callback. */
++    auto *ref = new std::shared_ptr<HakiosCommandBuffer>(cb);
++    hakios_metal_cb_commit(cb->hm, on_hakios_cb_completed, ref);
++    return true;
++}
++
++bool hm_command_buffer_wait_scheduled(NmbCommandBuffer *c) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    if (!cb) {
++        set_error("null command buffer");
++        return false;
++    }
++    std::unique_lock<std::mutex> lk(cb->mu);
++    if (!cb->committed) {
++        set_error("waitUntilScheduled on uncommitted command buffer");
++        return false;
++    }
++    cb->cv.wait(lk, [&] { return cb->scheduled_done || cb->completed_done; });
++    return true;
++}
++
++int hm_command_buffer_wait(NmbCommandBuffer *c, uint64_t timeout_ms) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    if (!cb) return 0;
++    if (timeout_ms == 0) {
++        hakios_metal_cb_wait(cb->hm);
++        std::unique_lock<std::mutex> lk(cb->mu);
++        if (cb->committed && cb->callback_tid != std::this_thread::get_id()) {
++            cb->cv.wait(lk, [&] { return cb->completed_done; });
++        }
++        return 0;
++    }
++    std::unique_lock<std::mutex> lk(cb->mu);
++    if (!cb->committed || cb->callback_tid == std::this_thread::get_id()) return 0;
++    const bool done = cb->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return cb->completed_done; });
++    return done ? 0 : 1;
++}
++
++uint64_t hm_command_buffer_status(const NmbCommandBuffer *c) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    if (!cb || !cb->hm) return 0;
++    return static_cast<uint64_t>(hakios_metal_cb_status(cb->hm));
++}
++
++size_t hm_command_buffer_error(const NmbCommandBuffer *c, char *out, size_t size) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    if (!cb || !cb->hm) {
++        if (out && size > 0) out[0] = '\0';
++        return 0;
++    }
++    const char *err = hakios_metal_cb_error(cb->hm);
++    return copy_cstr(err ? std::string(err) : std::string(), out, size);
++}
++
++double hm_command_buffer_gpu_time(const NmbCommandBuffer *c, bool end) {
++    auto *cb = unbox_raw<HakiosCommandBuffer>(c);
++    if (!cb) return 0.0;
++    std::lock_guard<std::mutex> lk(cb->mu);
++    return end ? cb->gpu_end_sec : cb->gpu_start_sec;
++}
++
++/* ---- Encoders: Compute, Blit, Render ------------------------------------------------------ */
++
++static StageBindings *bindings_for_stage(HakiosEncoder *enc, uint32_t stage) {
++    if (!enc || enc->ended) return nullptr;
++    if (enc->kind == EncoderKind::Compute && stage == 0) return &enc->compute_bindings;
++    if (enc->kind == EncoderKind::Render && stage == 1) return &enc->vs_bindings;
++    if (enc->kind == EncoderKind::Render && stage == 2) return &enc->fs_bindings;
++    return nullptr;
++}
++
++NmbEncoder *hm_compute_encoder_new(NmbCommandBuffer *c) {
++    auto cb = unbox_shared<HakiosCommandBuffer>(c);
++    if (!cb) {
++        set_error("null command buffer");
++        return nullptr;
++    }
++    auto enc = std::make_shared<HakiosEncoder>();
++    enc->kind = EncoderKind::Compute;
++    enc->cb = std::move(cb);
++    return box_handle<NmbEncoder>(std::move(enc));
++}
++
++NmbEncoder *hm_blit_encoder_new(NmbCommandBuffer *c) {
++    auto cb = unbox_shared<HakiosCommandBuffer>(c);
++    if (!cb) {
++        set_error("null command buffer");
++        return nullptr;
++    }
++    auto enc = std::make_shared<HakiosEncoder>();
++    enc->kind = EncoderKind::Blit;
++    enc->cb = std::move(cb);
++    return box_handle<NmbEncoder>(std::move(enc));
++}
++
++static unsigned map_store_action(uint64_t metal_store) {
++    /* MTLStoreAction: DontCare=0, Store=1, MultisampleResolve=2, StoreAndMultisampleResolve=3.
++     * hakios_metal render passes accept 0 or 1; MSAA resolve is emitted via hakios_metal_cb_blit at endEncoding. */
++    if (metal_store == 0) return 0u;
++    return 1u;
++}
++
++NmbEncoder *hm_render_encoder_new(NmbCommandBuffer *c, const struct NmbRenderPassDescriptor *desc) {
++    auto cb = unbox_shared<HakiosCommandBuffer>(c);
++    if (!cb || !desc) {
++        set_error("null command buffer or render pass descriptor");
++        return nullptr;
++    }
++    auto enc = std::make_shared<HakiosEncoder>();
++    enc->kind = EncoderKind::Render;
++    enc->cb = cb;
++
++    bool has_any_attachment = false;
++    auto &rp = enc->hm_pass;
++    std::memset(&rp, 0, sizeof(rp));
++
++    /* Color attachment 0 */
++    if (desc->colors[0].texture) {
++        auto tex = unbox_shared<HakiosTexture>(desc->colors[0].texture);
++        if (!tex) {
++            set_error("invalid color0 texture");
++            return nullptr;
++        }
++        has_any_attachment = true;
++        cb->track_texture(tex.get());
++        enc->refs.push_back(tex);
++        rp.color0 = tex->hm;
++        rp.color0_level = static_cast<unsigned>(desc->colors[0].level);
++        rp.color0_slice = static_cast<unsigned>(desc->colors[0].slice);
++        rp.load_action = static_cast<unsigned>(desc->colors[0].load);
++        rp.store_action = map_store_action(desc->colors[0].store);
++        for (int k = 0; k < 4; ++k) rp.clear_color[k] = desc->colors[0].clear[k];
++
++        if (desc->colors[0].resolve_texture && (desc->colors[0].store == 2 || desc->colors[0].store == 3)) {
++            auto rtex = unbox_shared<HakiosTexture>(desc->colors[0].resolve_texture);
++            if (rtex) {
++                cb->track_texture(rtex.get());
++                enc->refs.push_back(rtex);
++                enc->resolves.push_back(ResolveTarget{tex, static_cast<uint32_t>(desc->colors[0].level), rtex,
++                                                      static_cast<uint32_t>(desc->colors[0].resolve_level)});
++            }
++        }
++    }
++
++    /* Color attachments 1..7 (MRT) */
++    for (unsigned i = 1; i < kMaxColorAttachments; ++i) {
++        const auto &att = desc->colors[i];
++        if (!att.texture) continue;
++        auto tex = unbox_shared<HakiosTexture>(att.texture);
++        if (!tex) {
++            set_error("invalid MRT color attachment texture");
++            return nullptr;
++        }
++        has_any_attachment = true;
++        cb->track_texture(tex.get());
++        enc->refs.push_back(tex);
++        auto &m = rp.more[i - 1];
++        m.texture = tex->hm;
++        m.load_action = static_cast<unsigned>(att.load);
++        m.store_action = map_store_action(att.store);
++        for (int k = 0; k < 4; ++k) m.clear_color[k] = att.clear[k];
++        m.level = static_cast<unsigned>(att.level);
++        m.slice = static_cast<unsigned>(att.slice);
++
++        if (att.resolve_texture && (att.store == 2 || att.store == 3)) {
++            auto rtex = unbox_shared<HakiosTexture>(att.resolve_texture);
++            if (rtex) {
++                cb->track_texture(rtex.get());
++                enc->refs.push_back(rtex);
++                enc->resolves.push_back(ResolveTarget{tex, static_cast<uint32_t>(att.level), rtex,
++                                                      static_cast<uint32_t>(att.resolve_level)});
++            }
++        }
++    }
++
++    /* Depth attachment */
++    if (desc->depth.texture) {
++        auto tex = unbox_shared<HakiosTexture>(desc->depth.texture);
++        if (!tex) {
++            set_error("invalid depth texture");
++            return nullptr;
++        }
++        has_any_attachment = true;
++        cb->track_texture(tex.get());
++        enc->refs.push_back(tex);
++        rp.depth = tex->hm;
++        rp.depth_level = static_cast<unsigned>(desc->depth.level);
++        rp.depth_slice = static_cast<unsigned>(desc->depth.slice);
++        rp.depth_load_action = static_cast<unsigned>(desc->depth.load);
++        rp.depth_store_action = map_store_action(desc->depth.store);
++        rp.clear_depth = desc->depth.clear[0];
++    }
++
++    /* Stencil attachment */
++    if (desc->stencil.texture) {
++        auto tex = unbox_shared<HakiosTexture>(desc->stencil.texture);
++        if (!tex) {
++            set_error("invalid stencil texture");
++            return nullptr;
++        }
++        has_any_attachment = true;
++        cb->track_texture(tex.get());
++        enc->refs.push_back(tex);
++        rp.stencil = tex->hm;
++        rp.stencil_load_action = static_cast<unsigned>(desc->stencil.load);
++        rp.stencil_store_action = map_store_action(desc->stencil.store);
++        rp.clear_stencil = static_cast<unsigned>(desc->stencil.clear[0]);
++    }
++
++    if (!has_any_attachment) {
++        set_error("render pass descriptor has no color, depth, or stencil attachment");
++        return nullptr;
++    }
++
++    if (desc->visibility) {
++        auto vb = unbox_shared<HakiosBuffer>(desc->visibility);
++        if (vb) {
++            cb->track_buffer(vb.get());
++            enc->refs.push_back(vb);
++            rp.visibility = vb->hm;
++        }
++    }
++
++    cb->queue->dev->render_passes.fetch_add(1, std::memory_order_relaxed);
++    return box_handle<NmbEncoder>(std::move(enc));
++}
++
++bool hm_encoder_end(NmbEncoder *e) {
++    auto enc = unbox_shared<HakiosEncoder>(e);
++    if (!enc || enc->ended) {
++        release_box<HakiosEncoder>(e);
++        set_error("encoder already ended or null");
++        return false;
++    }
++    enc->ended = true;
++    bool ok = true;
++
++    if (enc->kind == EncoderKind::Render) {
++        auto &rp = enc->hm_pass;
++        if (enc->draw_count == 0) {
++            bool any_clear = (rp.color0 && rp.load_action == 2) || (rp.depth && rp.depth_load_action == 2) ||
++                             (rp.stencil && rp.stencil_load_action == 2);
++            for (int i = 0; i < 7 && !any_clear; ++i) {
++                if (rp.more[i].texture && rp.more[i].load_action == 2) any_clear = true;
++            }
++            if (any_clear) {
++                if (hakios_metal_cb_clear(enc->cb->hm, &rp) != 0) {
++                    set_hm_error("hakios_metal_cb_clear failed");
++                    ok = false;
++                }
++            }
++        }
++        if (enc->vs_textures_set) {
++            hakios_metal_cb_set_vertex_textures(enc->cb->hm, nullptr, 0, nullptr, 0);
++        }
++        if (ok) {
++            for (const auto &r : enc->resolves) {
++                const unsigned rw = std::max(1u, hakios_metal_texture_width(r.dst->hm) >> r.dst_level);
++                const unsigned rh = std::max(1u, hakios_metal_texture_height(r.dst->hm) >> r.dst_level);
++                if (hakios_metal_cb_blit(enc->cb->hm, r.src->hm, r.src_level, 0, 0, rw, rh, r.dst->hm, r.dst_level, 0, 0,
++                                         rw, rh, 0) != 0) {
++                    set_hm_error("MSAA resolve blit failed");
++                    ok = false;
++                    break;
++                }
++            }
++        }
++    }
++
++    release_box<HakiosEncoder>(e);
++    return ok;
++}
++
++void hm_encoder_discard(NmbEncoder *e) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (enc) enc->ended = true;
++    release_box<HakiosEncoder>(e);
++}
++
++bool hm_encoder_set_buffer(NmbEncoder *e, uint32_t stage, NmbBuffer *b, uint64_t offset, uint32_t index) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto *sb = bindings_for_stage(enc, stage);
++    if (!sb || index >= kMaxBufferSlots) {
++        set_error("invalid encoder stage or buffer index");
++        return false;
++    }
++    if (b) {
++        auto buf = unbox_shared<HakiosBuffer>(b);
++        enc->cb->track_buffer(buf.get());
++        enc->refs.push_back(buf);
++        sb->buffers[index] = buf->hm;
++        sb->offsets[index] = offset;
++        if (index + 1 > sb->max_buffer) sb->max_buffer = index + 1;
++    } else {
++        sb->buffers[index] = nullptr;
++        sb->offsets[index] = 0;
++    }
++    return true;
++}
++
++bool hm_encoder_set_buffer_offset(NmbEncoder *e, uint32_t stage, uint64_t offset, uint32_t index) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto *sb = bindings_for_stage(enc, stage);
++    if (!sb || index >= kMaxBufferSlots) {
++        set_error("invalid encoder stage or buffer index");
++        return false;
++    }
++    sb->offsets[index] = offset;
++    return true;
++}
++
++bool hm_encoder_set_bytes(NmbEncoder *e, uint32_t stage, const void *bytes, size_t length, uint32_t index) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto *sb = bindings_for_stage(enc, stage);
++    if (!sb || index >= kMaxBufferSlots) {
++        set_error("invalid encoder stage or setBytes index");
++        return false;
++    }
++    hakios_metal_buffer *hb = nullptr;
++    uint64_t off = 0;
++    if (!enc->cb->alloc_transient(bytes, length, &hb, &off)) return false;
++    sb->buffers[index] = hb;
++    sb->offsets[index] = off;
++    if (index + 1 > sb->max_buffer) sb->max_buffer = index + 1;
++    return true;
++}
++
++bool hm_encoder_set_texture(NmbEncoder *e, uint32_t stage, NmbTexture *t, uint32_t index) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto *sb = bindings_for_stage(enc, stage);
++    if (!sb || index >= kMaxTextureSlots) {
++        set_error("invalid encoder stage or texture index");
++        return false;
++    }
++    if (t) {
++        auto tex = unbox_shared<HakiosTexture>(t);
++        enc->cb->track_texture(tex.get());
++        enc->refs.push_back(tex);
++        sb->textures[index] = tex->hm;
++        if (index + 1 > sb->max_texture) sb->max_texture = index + 1;
++    } else {
++        sb->textures[index] = nullptr;
++    }
++    if (enc->kind == EncoderKind::Render && stage == 1) enc->vs_textures_dirty = true;
++    return true;
++}
++
++bool hm_encoder_set_sampler(NmbEncoder *e, uint32_t stage, NmbSampler *s, uint32_t index) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto *sb = bindings_for_stage(enc, stage);
++    if (!sb || index >= kMaxSamplerSlots) {
++        set_error("invalid encoder stage or sampler index");
++        return false;
++    }
++    if (s) {
++        auto samp = unbox_shared<HakiosSampler>(s);
++        enc->refs.push_back(samp);
++        sb->samplers[index] = samp->hm;
++        if (index + 1 > sb->max_sampler) sb->max_sampler = index + 1;
++    } else {
++        sb->samplers[index] = nullptr;
++    }
++    if (enc->kind == EncoderKind::Render && stage == 1) enc->vs_textures_dirty = true;
++    return true;
++}
++
++/* ---- Compute Encoder ---------------------------------------------------------------------- */
++
++bool hm_compute_set_pipeline(NmbEncoder *e, NmbComputePipeline *p) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto pipe = unbox_shared<HakiosComputePipeline>(p);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Compute || !pipe) {
++        set_error("invalid compute encoder or pipeline");
++        return false;
++    }
++    enc->compute_pipeline = std::move(pipe);
++    return true;
++}
++
++bool hm_compute_set_threadgroup_memory(NmbEncoder *e, uint32_t length, uint32_t index) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Compute) {
++        set_error("invalid compute encoder");
++        return false;
++    }
++    if (index != 0) {
++        set_error("hakios-metal supports threadgroup memory at index 0 only");
++        return false;
++    }
++    hakios_metal_cb_set_threadgroup_length(enc->cb->hm, length);
++    return true;
++}
++
++bool hm_compute_dispatch(NmbEncoder *e, const uint64_t size[3], const uint64_t per_group[3], bool threads) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Compute || !enc->compute_pipeline || !size || !per_group) {
++        set_error("invalid compute dispatch state");
++        return false;
++    }
++    if (per_group[0] == 0 || per_group[1] == 0 || per_group[2] == 0) {
++        set_error("threadsPerThreadgroup has a zero dimension");
++        return false;
++    }
++    if (size[0] == 0 || size[1] == 0 || size[2] == 0) return true; /* Metal no-op dispatch */
++
++    unsigned groups[3] = {};
++    unsigned tpg[3] = {static_cast<unsigned>(per_group[0]), static_cast<unsigned>(per_group[1]),
++                       static_cast<unsigned>(per_group[2])};
++    for (int i = 0; i < 3; ++i) {
++        groups[i] = threads ? static_cast<unsigned>((size[i] + per_group[i] - 1) / per_group[i])
++                            : static_cast<unsigned>(size[i]);
++    }
++
++    const auto &b = enc->compute_bindings;
++    const int rc = hakios_metal_cb_dispatch2(
++        enc->cb->hm, enc->compute_pipeline->hm, groups, tpg, b.max_buffer ? b.buffers : nullptr,
++        b.max_buffer ? b.offsets : nullptr, b.max_buffer, b.max_texture ? b.textures : nullptr, b.max_texture,
++        b.max_sampler ? b.samplers : nullptr, b.max_sampler);
++    if (rc != 0) {
++        set_hm_error("hakios_metal_cb_dispatch2 failed");
++        return false;
++    }
++    enc->cb->queue->dev->compute_dispatches.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++/* ---- Render Encoder ----------------------------------------------------------------------- */
++
++bool hm_render_set_pipeline(NmbEncoder *e, NmbRenderPipeline *p) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto pipe = unbox_shared<HakiosRenderPipeline>(p);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render || !pipe) {
++        set_error("invalid render encoder or pipeline");
++        return false;
++    }
++    enc->render_pipeline = std::move(pipe);
++    return true;
++}
++
++bool hm_render_set_depth_stencil(NmbEncoder *e, NmbDepthStencil *ds) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render) {
++        set_error("invalid render encoder");
++        return false;
++    }
++    if (!ds) {
++        enc->depth_stencil.reset();
++        enc->hm_pass.depth_state_set = 0;
++        enc->hm_pass.stencil_state_set = 0;
++        return true;
++    }
++    auto state = unbox_shared<HakiosDepthStencil>(ds);
++    enc->depth_stencil = state;
++    auto &rp = enc->hm_pass;
++    rp.depth_state_set = 1;
++    rp.depth_compare = static_cast<unsigned>(state->desc.compare);
++    rp.depth_write = state->desc.write != 0 ? 1 : 0;
++
++    auto is_default_stencil = [](const NmbStencil &f) {
++        return f.compare == 7 /* Always */ && f.failure == 0 && f.depth_failure == 0 && f.pass == 0;
++    };
++    const bool stencil_on = !is_default_stencil(state->desc.front) || !is_default_stencil(state->desc.back);
++    rp.stencil_state_set = stencil_on ? 1 : 0;
++    auto copy_face = [](const NmbStencil &s) {
++        hakios_metal_render_pass::hakios_metal_stencil_face out{};
++        out.compare = static_cast<unsigned>(s.compare);
++        out.stencil_fail = static_cast<unsigned>(s.failure);
++        out.depth_fail = static_cast<unsigned>(s.depth_failure);
++        out.pass = static_cast<unsigned>(s.pass);
++        out.read_mask = static_cast<unsigned>(s.read_mask);
++        out.write_mask = static_cast<unsigned>(s.write_mask);
++        return out;
++    };
++    rp.stencil_front = copy_face(state->desc.front);
++    rp.stencil_back = copy_face(state->desc.back);
++    return true;
++}
++
++bool hm_render_set_viewport(NmbEncoder *e, const double viewport[6]) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render || !viewport) {
++        set_error("invalid render encoder or viewport");
++        return false;
++    }
++    enc->has_viewport = true;
++    enc->viewport = hakios_metal_viewport{viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5]};
++    return true;
++}
++
++bool hm_render_set_viewports(NmbEncoder *e, const double *viewports, uint64_t count) {
++    if (!viewports || count == 0) {
++        set_error("empty viewports");
++        return false;
++    }
++    if (count > 1) {
++        set_error("hakios-metal supports a single viewport per draw");
++        return false;
++    }
++    return hm_render_set_viewport(e, viewports);
++}
++
++bool hm_render_set_scissor(NmbEncoder *e, const uint64_t rect[4]) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render || !rect) {
++        set_error("invalid render encoder or scissor rect");
++        return false;
++    }
++    enc->has_scissor = true;
++    enc->scissor = hakios_metal_scissor{static_cast<unsigned>(rect[0]), static_cast<unsigned>(rect[1]),
++                                        static_cast<unsigned>(rect[2]), static_cast<unsigned>(rect[3])};
++    return true;
++}
++
++bool hm_render_set_scissors(NmbEncoder *e, const uint64_t *rects, uint64_t count) {
++    if (!rects || count == 0) {
++        set_error("empty scissor rects");
++        return false;
++    }
++    if (count > 1) {
++        set_error("hakios-metal supports a single scissor rect per draw");
++        return false;
++    }
++    return hm_render_set_scissor(e, rects);
++}
++
++bool hm_render_set_raster(NmbEncoder *e, uint64_t cull_mode, uint64_t winding, uint64_t /*fill_mode*/) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render) {
++        set_error("invalid render encoder");
++        return false;
++    }
++    enc->hm_pass.cull_mode = static_cast<unsigned>(cull_mode);
++    enc->hm_pass.winding = static_cast<unsigned>(winding);
++    return true;
++}
++
++bool hm_render_set_stencil_reference(NmbEncoder *e, uint32_t front, uint32_t back) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render) {
++        set_error("invalid render encoder");
++        return false;
++    }
++    enc->hm_pass.stencil_front_reference = front;
++    enc->hm_pass.stencil_back_reference = back;
++    return true;
++}
++
++bool hm_render_set_blend_color(NmbEncoder *e, const float color[4]) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render || !color) {
++        set_error("invalid render encoder or blend color");
++        return false;
++    }
++    for (int i = 0; i < 4; ++i) enc->hm_pass.blend_color[i] = color[i];
++    return true;
++}
++
++bool hm_render_set_depth_bias(NmbEncoder *e, float /*bias*/, float /*slope_scale*/, float /*clamp*/) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render) {
++        set_error("invalid render encoder");
++        return false;
++    }
++    return true;
++}
++
++bool hm_render_set_depth_clip_mode(NmbEncoder *e, uint64_t /*mode*/) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render) {
++        set_error("invalid render encoder");
++        return false;
++    }
++    return true;
++}
++
++bool hm_render_set_line_width(NmbEncoder *e, float /*width*/) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render) {
++        set_error("invalid render encoder");
++        return false;
++    }
++    return true;
++}
++
++bool hm_render_set_visibility_mode(NmbEncoder *e, uint64_t mode, uint64_t offset) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render) {
++        set_error("invalid render encoder");
++        return false;
++    }
++    enc->hm_pass.visibility_mode = static_cast<unsigned>(mode);
++    enc->hm_pass.visibility_offset = offset;
++    return true;
++}
++
++static void sync_vertex_textures(HakiosEncoder *enc) {
++    if (!enc->vs_textures_dirty) return;
++    const auto &vs = enc->vs_bindings;
++    hakios_metal_cb_set_vertex_textures(enc->cb->hm, vs.max_texture ? vs.textures : nullptr, vs.max_texture,
++                                        vs.max_sampler ? vs.samplers : nullptr, vs.max_sampler);
++    enc->vs_textures_dirty = false;
++    enc->vs_textures_set = (vs.max_texture > 0 || vs.max_sampler > 0);
++}
++
++static void prepare_visibility_reset(HakiosEncoder *enc) {
++    auto &rp = enc->hm_pass;
++    if (rp.visibility_mode != 0 && rp.visibility != nullptr) {
++        const bool first_use = enc->visibility_offsets_used.insert(rp.visibility_offset).second;
++        rp.visibility_reset = first_use ? 1 : 0;
++    } else {
++        rp.visibility_reset = 0;
++    }
++}
++
++static void transition_pass_after_first_draw(HakiosEncoder *enc) {
++    if (enc->draw_count > 0) return;
++    auto &rp = enc->hm_pass;
++    if (rp.color0) rp.load_action = 1; /* MTLLoadActionLoad */
++    for (int i = 0; i < 7; ++i) {
++        if (rp.more[i].texture) rp.more[i].load_action = 1;
++    }
++    if (rp.depth) rp.depth_load_action = 1;
++    if (rp.stencil) rp.stencil_load_action = 1;
++}
++
++bool hm_render_draw(NmbEncoder *e, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances,
++                    uint32_t base_instance) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render || !enc->render_pipeline) {
++        set_error("render draw without valid encoder or pipeline");
++        return false;
++    }
++    if (count == 0 || instances == 0) return true;
++
++    sync_vertex_textures(enc);
++    prepare_visibility_reset(enc);
++
++    const auto &vs = enc->vs_bindings;
++    const auto &fs = enc->fs_bindings;
++    const int rc = hakios_metal_cb_draw3(
++        enc->cb->hm, enc->render_pipeline->hm, &enc->hm_pass, enc->has_viewport ? &enc->viewport : nullptr,
++        enc->has_scissor ? &enc->scissor : nullptr, static_cast<unsigned>(primitive), start, count, instances,
++        base_instance, vs.max_buffer ? vs.buffers : nullptr, vs.max_buffer ? vs.offsets : nullptr, vs.max_buffer,
++        fs.max_buffer ? fs.buffers : nullptr, fs.max_buffer ? fs.offsets : nullptr, fs.max_buffer,
++        fs.max_texture ? fs.textures : nullptr, fs.max_texture, fs.max_sampler ? fs.samplers : nullptr,
++        fs.max_sampler);
++    if (rc != 0) {
++        set_hm_error("hakios_metal_cb_draw3 failed");
++        return false;
++    }
++    transition_pass_after_first_draw(enc);
++    enc->draw_count++;
++    enc->cb->queue->dev->render_draws.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_render_draw_indexed(NmbEncoder *e, uint64_t primitive, uint32_t count, uint64_t index_type, NmbBuffer *indices,
++                            uint64_t offset, uint32_t instances, int32_t base_vertex, uint32_t base_instance) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto idx_buf = unbox_shared<HakiosBuffer>(indices);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Render || !enc->render_pipeline || !idx_buf) {
++        set_error("indexed render draw without valid encoder, pipeline, or index buffer");
++        return false;
++    }
++    if (count == 0 || instances == 0) return true;
++
++    enc->cb->track_buffer(idx_buf.get());
++    enc->refs.push_back(idx_buf);
++    sync_vertex_textures(enc);
++    prepare_visibility_reset(enc);
++
++    const auto &vs = enc->vs_bindings;
++    const auto &fs = enc->fs_bindings;
++    const int rc = hakios_metal_cb_draw_indexed(
++        enc->cb->hm, enc->render_pipeline->hm, &enc->hm_pass, enc->has_viewport ? &enc->viewport : nullptr,
++        enc->has_scissor ? &enc->scissor : nullptr, static_cast<unsigned>(primitive), count,
++        static_cast<unsigned>(index_type), idx_buf->hm, offset, instances, base_vertex, base_instance,
++        vs.max_buffer ? vs.buffers : nullptr, vs.max_buffer ? vs.offsets : nullptr, vs.max_buffer,
++        fs.max_buffer ? fs.buffers : nullptr, fs.max_buffer ? fs.offsets : nullptr, fs.max_buffer,
++        fs.max_texture ? fs.textures : nullptr, fs.max_texture, fs.max_sampler ? fs.samplers : nullptr,
++        fs.max_sampler);
++    if (rc != 0) {
++        set_hm_error("hakios_metal_cb_draw_indexed failed");
++        return false;
++    }
++    transition_pass_after_first_draw(enc);
++    enc->draw_count++;
++    enc->cb->queue->dev->render_draws.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++/* ---- Blit Encoder ------------------------------------------------------------------------- */
++
++bool hm_blit_copy_buffer(NmbEncoder *e, NmbBuffer *source, uint64_t source_offset, NmbBuffer *destination,
++                         uint64_t destination_offset, uint64_t size) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto src = unbox_shared<HakiosBuffer>(source);
++    auto dst = unbox_shared<HakiosBuffer>(destination);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Blit || !src || !dst) {
++        set_error("invalid blit encoder or buffer");
++        return false;
++    }
++    if (size == 0) return true;
++    enc->cb->track_buffer(src.get());
++    enc->cb->track_buffer(dst.get());
++    if (hakios_metal_cb_copy(enc->cb->hm, src->hm, source_offset, dst->hm, destination_offset, size) != 0) {
++        set_hm_error("hakios_metal_cb_copy failed");
++        return false;
++    }
++    enc->cb->queue->dev->blit_copies.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_blit_fill_buffer(NmbEncoder *e, NmbBuffer *b, uint64_t start, uint64_t end, uint8_t value) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto buf = unbox_shared<HakiosBuffer>(b);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Blit || !buf || end < start) {
++        set_error("invalid blit fillBuffer arguments");
++        return false;
++    }
++    if (end == start) return true;
++    enc->cb->track_buffer(buf.get());
++    if (hakios_metal_cb_fill(enc->cb->hm, buf->hm, start, end - start, value) != 0) {
++        set_hm_error("hakios_metal_cb_fill failed");
++        return false;
++    }
++    return true;
++}
++
++bool hm_blit_copy_texture(NmbEncoder *e, NmbTexture *source, uint64_t source_slice, uint64_t source_level,
++                          const uint64_t source_origin[3], const uint64_t size[3], NmbTexture *destination,
++                          uint64_t destination_slice, uint64_t destination_level,
++                          const uint64_t destination_origin[3]) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto src = unbox_shared<HakiosTexture>(source);
++    auto dst = unbox_shared<HakiosTexture>(destination);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Blit || !src || !dst || !source_origin || !size ||
++        !destination_origin) {
++        set_error("invalid blit copyTexture arguments");
++        return false;
++    }
++    if (size[0] == 0 || size[1] == 0 || size[2] == 0) return true;
++    if (source_slice != 0 || destination_slice != 0 || source_origin[2] != 0 || destination_origin[2] != 0 ||
++        size[2] != 1) {
++        set_error("hakios-metal blit copyTexture supports 2D single-slice copies only");
++        return false;
++    }
++    enc->cb->track_texture(src.get());
++    enc->cb->track_texture(dst.get());
++    const int rc = hakios_metal_cb_blit(
++        enc->cb->hm, src->hm, static_cast<unsigned>(source_level), static_cast<unsigned>(source_origin[0]),
++        static_cast<unsigned>(source_origin[1]), static_cast<unsigned>(size[0]), static_cast<unsigned>(size[1]),
++        dst->hm, static_cast<unsigned>(destination_level), static_cast<unsigned>(destination_origin[0]),
++        static_cast<unsigned>(destination_origin[1]), static_cast<unsigned>(size[0]), static_cast<unsigned>(size[1]),
++        0);
++    if (rc != 0) {
++        set_hm_error("hakios_metal_cb_blit failed");
++        return false;
++    }
++    enc->cb->queue->dev->blit_copies.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_blit_buffer_to_texture(NmbEncoder *e, NmbBuffer *source, uint64_t offset, uint64_t bytes_per_row,
++                               uint64_t /*bytes_per_image*/, const uint64_t size[3], NmbTexture *destination,
++                               uint64_t slice, uint64_t level, const uint64_t origin[3]) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto src = unbox_shared<HakiosBuffer>(source);
++    auto dst = unbox_shared<HakiosTexture>(destination);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Blit || !src || !dst || !size || !origin) {
++        set_error("invalid blit bufferToTexture arguments");
++        return false;
++    }
++    if (size[0] == 0 || size[1] == 0 || size[2] == 0) return true;
++    if (slice != 0 || origin[2] != 0 || size[2] != 1) {
++        set_error("hakios-metal bufferToTexture supports 2D single-slice copies only");
++        return false;
++    }
++    enc->cb->track_buffer(src.get());
++    enc->cb->track_texture(dst.get());
++
++    const unsigned fmt = hakios_metal_texture_format(dst->hm);
++    const unsigned w = static_cast<unsigned>(size[0]);
++    const unsigned h = static_cast<unsigned>(size[1]);
++    hakios_metal_texture *tmp = nullptr;
++
++    if ((offset % kLinearRowAlignment) == 0 && (bytes_per_row % kLinearRowAlignment) == 0) {
++        tmp = hakios_metal_texture_new_buffer(src->hm, 2 /* 2D */, fmt, w, h, 1 /* ShaderRead */, offset, bytes_per_row);
++    }
++    if (!tmp) {
++        /* Fallback for unaligned small uploads: stage CPU bytes into a 64B-aligned texture and GPU-blit. */
++        const uint8_t *base = static_cast<const uint8_t *>(hakios_metal_buffer_contents(src->hm));
++        const uint64_t blen = hakios_metal_buffer_length(src->hm);
++        if (!base || offset >= blen) {
++            set_hm_error("bufferToTexture alignment/backing error");
++            return false;
++        }
++        tmp = hakios_metal_texture_new(enc->cb->queue->dev->hm, 2 /* 2D */, fmt, w, h, 1 /* ShaderRead */);
++        if (!tmp) {
++            set_hm_error("bufferToTexture staging allocation failed");
++            return false;
++        }
++        if (hakios_metal_texture_replace(tmp, 0, 0, w, h, base + offset, bytes_per_row) != 0) {
++            set_hm_error("bufferToTexture staging upload failed");
++            hakios_metal_texture_free(tmp);
++            return false;
++        }
++    }
++    const int rc = hakios_metal_cb_blit(enc->cb->hm, tmp, 0, 0, 0, w, h, dst->hm, static_cast<unsigned>(level),
++                                        static_cast<unsigned>(origin[0]), static_cast<unsigned>(origin[1]), w, h, 0);
++    hakios_metal_texture_free(tmp);
++    if (rc != 0) {
++        set_hm_error("bufferToTexture GPU blit failed");
++        return false;
++    }
++    enc->cb->queue->dev->blit_copies.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_blit_texture_to_buffer(NmbEncoder *e, NmbTexture *source, uint64_t slice, uint64_t level,
++                               const uint64_t origin[3], const uint64_t size[3], NmbBuffer *destination,
++                               uint64_t offset, uint64_t bytes_per_row, uint64_t /*bytes_per_image*/) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto src = unbox_shared<HakiosTexture>(source);
++    auto dst = unbox_shared<HakiosBuffer>(destination);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Blit || !src || !dst || !origin || !size) {
++        set_error("invalid blit textureToBuffer arguments");
++        return false;
++    }
++    if (size[0] == 0 || size[1] == 0 || size[2] == 0) return true;
++    if (slice != 0 || origin[2] != 0 || size[2] != 1) {
++        set_error("hakios-metal textureToBuffer supports 2D single-slice copies only");
++        return false;
++    }
++    if ((offset % kLinearRowAlignment) != 0 || (bytes_per_row % kLinearRowAlignment) != 0) {
++        set_error("hakios-metal textureToBuffer requires 64-byte aligned offset and bytesPerRow");
++        return false;
++    }
++    enc->cb->track_texture(src.get());
++    enc->cb->track_buffer(dst.get());
++
++    const unsigned fmt = hakios_metal_texture_format(src->hm);
++    const unsigned w = static_cast<unsigned>(size[0]);
++    const unsigned h = static_cast<unsigned>(size[1]);
++    hakios_metal_texture *dst_view = hakios_metal_texture_new_buffer(
++        dst->hm, 2 /* 2D */, fmt, w, h, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET, offset, bytes_per_row);
++    if (!dst_view) {
++        set_hm_error("textureToBuffer buffer-view creation failed");
++        return false;
++    }
++    const int rc = hakios_metal_cb_blit(enc->cb->hm, src->hm, static_cast<unsigned>(level),
++                                        static_cast<unsigned>(origin[0]), static_cast<unsigned>(origin[1]), w, h,
++                                        dst_view, 0, 0, 0, w, h, 0);
++    hakios_metal_texture_free(dst_view);
++    if (rc != 0) {
++        set_hm_error("textureToBuffer GPU blit failed");
++        return false;
++    }
++    enc->cb->queue->dev->blit_copies.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++bool hm_blit_generate_mipmaps(NmbEncoder *e, NmbTexture *t) {
++    auto *enc = unbox_raw<HakiosEncoder>(e);
++    auto tex = unbox_shared<HakiosTexture>(t);
++    if (!enc || enc->ended || enc->kind != EncoderKind::Blit || !tex) {
++        set_error("invalid blit encoder or texture");
++        return false;
++    }
++    enc->cb->track_texture(tex.get());
++    if (hakios_metal_cb_generate_mipmaps(enc->cb->hm, tex->hm) != 0) {
++        set_hm_error("hakios_metal_cb_generate_mipmaps failed");
++        return false;
++    }
++    return true;
++}
++
++constexpr NmbRuntimeOps kHakiosOps = {
++    NMB_BACKEND_HAKIOS,
++    "hakios",
++    hm_last_error,
++    hm_fixture_air,
++    hm_function_constant_air,
++    hm_device_open,
++    hm_device_release,
++    hm_device_name,
++    hm_device_max_buffer_length,
++    hm_device_work_stats,
++    hm_copy_census,
++    hm_phase_timings,
++    hm_device_memory_census,
++    hm_runtime_build,
++    hm_device_texture_counts,
++    hm_device_partial_counts,
++    hm_no_copy_remaps,
++    hm_device_shader_cache_stats,
++    hm_last_warning,
++    hm_device_max_threads_per_threadgroup,
++    hm_device_answer_selector,
++    hm_device_answer,
++    hm_device_vendor_name,
++    hm_device_family_waivers,
++    hm_device_linear_bytes_per_row,
++    hm_binary_archive_new,
++    hm_binary_archive_release,
++    hm_binary_archive_serialize,
++    hm_buffer_new,
++    hm_buffer_new_no_copy,
++    hm_buffer_new_no_copy_releasing,
++    hm_buffer_release,
++    hm_buffer_contents,
++    hm_buffer_length,
++    hm_buffer_gpu_address,
++    hm_buffer_set_purgeable_state,
++    hm_heap_new,
++    hm_heap_release,
++    hm_heap_size,
++    hm_heap_used_size,
++    hm_heap_allocated_size,
++    hm_heap_max_available_size,
++    hm_heap_set_purgeable_state,
++    hm_heap_new_buffer,
++    hm_heap_new_texture,
++    hm_texture_new,
++    hm_texture_new_on_buffer,
++    hm_texture_new_on_surface,
++    hm_texture_new_linear,
++    hm_texture_new_view,
++    hm_texture_set_purgeable_state,
++    hm_texture_release,
++    hm_texture_describe,
++    hm_texture_replace,
++    hm_texture_get_bytes,
++    hm_texture_new_iosurface,
++    hm_library_new,
++    hm_library_release,
++    hm_library_function_count,
++    hm_library_function_name,
++    hm_function_new,
++    hm_function_new_specialized,
++    hm_function_new_zero_constants,
++    hm_function_release,
++    hm_function_type,
++    hm_compute_pipeline_new,
++    hm_compute_pipeline_release,
++    hm_compute_pipeline_max_threads,
++    hm_compute_pipeline_execution_width,
++    hm_compute_pipeline_new_with_options,
++    hm_compute_pipeline_new_with_descriptor,
++    hm_render_pipeline_new,
++    hm_render_pipeline_new_with_options,
++    hm_render_pipeline_release,
++    hm_binary_archive_add_render,
++    hm_binary_archive_add_compute,
++    hm_binary_archive_add_compute_descriptor,
++    hm_sampler_new,
++    hm_sampler_release,
++    hm_depth_stencil_new,
++    hm_depth_stencil_release,
++    hm_queue_new,
++    hm_queue_release,
++    hm_command_buffer_new,
++    hm_command_buffer_release,
++    hm_command_buffer_uses_buffer,
++    hm_command_buffer_uses_texture,
++    hm_command_buffer_on_completed,
++    hm_command_buffer_on_scheduled,
++    hm_command_buffer_commit,
++    hm_command_buffer_wait_scheduled,
++    hm_command_buffer_wait,
++    hm_command_buffer_status,
++    hm_command_buffer_error,
++    hm_command_buffer_gpu_time,
++    hm_event_new,
++    hm_event_release,
++    hm_shared_event_value,
++    hm_shared_event_set_value,
++    hm_shared_event_wait,
++    hm_shared_event_notify,
++    hm_command_buffer_signal_event,
++    hm_command_buffer_wait_event,
++    hm_fence_new,
++    hm_fence_release,
++    hm_encoder_update_fence,
++    hm_encoder_wait_fence,
++    hm_compute_encoder_new,
++    hm_blit_encoder_new,
++    hm_render_encoder_new,
++    hm_encoder_end,
++    hm_encoder_discard,
++    hm_encoder_set_buffer,
++    hm_encoder_set_buffer_offset,
++    hm_encoder_set_bytes,
++    hm_encoder_set_texture,
++    hm_encoder_set_sampler,
++    hm_compute_set_pipeline,
++    hm_compute_set_threadgroup_memory,
++    hm_compute_dispatch,
++    hm_render_set_pipeline,
++    hm_render_set_depth_stencil,
++    hm_render_set_viewport,
++    hm_render_set_scissor,
++    hm_render_set_raster,
++    hm_render_set_stencil_reference,
++    hm_render_set_blend_color,
++    hm_render_set_depth_bias,
++    hm_render_set_depth_clip_mode,
++    hm_render_set_viewports,
++    hm_render_set_scissors,
++    hm_render_set_line_width,
++    hm_render_set_visibility_mode,
++    hm_render_draw,
++    hm_render_draw_indexed,
++    hm_blit_copy_buffer,
++    hm_blit_fill_buffer,
++    hm_blit_copy_texture,
++    hm_blit_buffer_to_texture,
++    hm_blit_texture_to_buffer,
++    hm_blit_generate_mipmaps,
++};
++
++} /* namespace */
++
++extern "C" {
++
++const struct NmbRuntimeOps *nmb_hakios_runtime_ops(void) { return &kHakiosOps; }
++
++void nmb_hakios_set_open_hook(struct hakios_metal_device *(*open_fn)(void)) {
++    g_open_hook.store(open_fn, std::memory_order_release);
++}
++
++} /* extern "C" */
+diff --git a/bridge/NativeMetalHakiosRuntime.h b/bridge/NativeMetalHakiosRuntime.h
+new file mode 100644
+index 0000000..99d0349
+--- /dev/null
++++ b/bridge/NativeMetalHakiosRuntime.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: MIT */
++/* Public entry points for the hakios-metal runtime backend (nmb-hakios) under AdrenoMetal's
++ * NmbRuntimeOps dispatch interface. Clean-room implementation over hakios-metal/hakios_metal.h. */
++#ifndef NATIVE_METAL_HAKIOS_RUNTIME_H
++#define NATIVE_METAL_HAKIOS_RUNTIME_H
++
++#ifndef NMB_WITH_HAKIOS_RUNTIME
++#define NMB_WITH_HAKIOS_RUNTIME 1
++#endif
++
++#include "NativeMetalRuntime.h"
++
++struct hakios_metal_device;
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Returns the static NmbRuntimeOps dispatch table backed by hakios_metal.h. */
++const struct NmbRuntimeOps *nmb_hakios_runtime_ops(void);
++
++/* Optional hook for host tests to override hakios_metal_open() (NULL restores default behavior:
++ * hakios_metal_open_fake() if GUAMP_HMETAL_FAKE=1, otherwise hakios_metal_open()). */
++void nmb_hakios_set_open_hook(struct hakios_metal_device *(*open_fn)(void));
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* NATIVE_METAL_HAKIOS_RUNTIME_H */
+diff --git a/bridge/NativeMetalRuntime.h b/bridge/NativeMetalRuntime.h
+new file mode 100644
+index 0000000..b03df98
+--- /dev/null
++++ b/bridge/NativeMetalRuntime.h
+@@ -0,0 +1,407 @@
++/* SPDX-License-Identifier: MIT */
++/* Runtime backend dispatch interface for the native Metal frontend (NativeBridgeMetalFrontend.mm).
++ * Allows selecting between the default metal2vulkan/Turnip backend ("m2v") and the opt-in
++ * hakios-metal/Adreno 610 native backend ("hakios") at device open time without symbol collisions.
++ *
++ * Default policy: ALWAYS "m2v" unless BOTH:
++ *   1. current process is "backboardd", AND
++ *   2. GUAMP_HMETAL=1 in environment (or boot-arg token guamp-hmetal=1 when GUAMP_HMETAL is unset).
++ */
++#ifndef NATIVE_METAL_RUNTIME_H
++#define NATIVE_METAL_RUNTIME_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "NativeMetalObjects.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum NmbBackendKind {
++    NMB_BACKEND_M2V = 0,
++    NMB_BACKEND_HAKIOS = 1,
++};
++
++struct NmbRuntimeOps {
++    enum NmbBackendKind kind;
++    const char *backend_name;
++
++    const char *(*last_error)(void);
++    const void *(*fixture_air)(size_t *length);
++    const void *(*function_constant_air)(size_t *length);
++
++    NmbDevice *(*device_open)(const char *loader, const char *cache);
++    void (*device_release)(NmbDevice *);
++    size_t (*device_name)(const NmbDevice *, char *out, size_t size);
++    uint64_t (*device_max_buffer_length)(const NmbDevice *);
++    bool (*device_work_stats)(const NmbDevice *, uint64_t out[10]);
++    bool (*copy_census)(uint64_t out[12]);
++    bool (*phase_timings)(uint64_t out[14]);
++    bool (*device_memory_census)(const NmbDevice *, uint64_t out[14]);
++    const char *(*runtime_build)(void);
++    bool (*device_texture_counts)(const NmbDevice *, uint64_t out[8]);
++    bool (*device_partial_counts)(const NmbDevice *, uint64_t out[8]);
++    bool (*no_copy_remaps)(uint64_t out[2]);
++    bool (*device_shader_cache_stats)(const NmbDevice *, struct NmbShaderCacheStats *);
++    size_t (*last_warning)(char *out, size_t size);
++    bool (*device_max_threads_per_threadgroup)(const NmbDevice *, uint64_t out[3]);
++    const char *(*device_answer_selector)(size_t index, uint32_t *kind);
++    bool (*device_answer)(const NmbDevice *, const char *selector, uint64_t arg, uint64_t *out);
++    size_t (*device_vendor_name)(const NmbDevice *, char *out, size_t size);
++    size_t (*device_family_waivers)(const NmbDevice *, char *out, size_t size);
++    uint64_t (*device_linear_bytes_per_row)(const NmbDevice *, uint64_t format, uint64_t width);
++
++    NmbBinaryArchive *(*binary_archive_new)(NmbDevice *, const char *path);
++    void (*binary_archive_release)(NmbBinaryArchive *);
++    bool (*binary_archive_serialize)(NmbBinaryArchive *, const char *path);
++
++    NmbBuffer *(*buffer_new)(NmbDevice *, uint64_t length, uint64_t options, const void *bytes);
++    NmbBuffer *(*buffer_new_no_copy)(NmbDevice *, void *pointer, uint64_t length, uint64_t options);
++    NmbBuffer *(*buffer_new_no_copy_releasing)(NmbDevice *, void *pointer, uint64_t length, uint64_t options,
++                                               void (*release)(void *context, void *pointer, uint64_t length), void *context);
++    void (*buffer_release)(NmbBuffer *);
++    void *(*buffer_contents)(const NmbBuffer *);
++    uint64_t (*buffer_length)(const NmbBuffer *);
++    uint64_t (*buffer_gpu_address)(const NmbBuffer *);
++    uint64_t (*buffer_set_purgeable_state)(const NmbBuffer *, uint64_t state);
++
++    NmbHeap *(*heap_new)(NmbDevice *, uint64_t type, uint64_t size, uint64_t options);
++    void (*heap_release)(NmbHeap *);
++    uint64_t (*heap_size)(const NmbHeap *);
++    uint64_t (*heap_used_size)(const NmbHeap *);
++    uint64_t (*heap_allocated_size)(const NmbHeap *);
++    uint64_t (*heap_max_available_size)(const NmbHeap *, uint64_t alignment);
++    uint64_t (*heap_set_purgeable_state)(const NmbHeap *, uint64_t state);
++    NmbBuffer *(*heap_new_buffer)(const NmbHeap *, uint64_t length, uint64_t options, uint64_t offset);
++    NmbTexture *(*heap_new_texture)(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset);
++
++    NmbTexture *(*texture_new)(NmbDevice *, const struct NmbTextureDescriptor *);
++    NmbTexture *(*texture_new_on_buffer)(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
++    NmbTexture *(*texture_new_on_surface)(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row,
++                                          uint32_t pixel_format, uint64_t plane, uint64_t width, uint64_t height, uint64_t chroma_offset,
++                                          uint64_t chroma_bytes_per_row);
++    NmbTexture *(*texture_new_linear)(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
++    NmbTexture *(*texture_new_view)(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
++    uint64_t (*texture_set_purgeable_state)(const NmbTexture *, uint64_t state);
++    void (*texture_release)(NmbTexture *);
++    void (*texture_describe)(const NmbTexture *, struct NmbTextureDescriptor *out);
++    bool (*texture_replace)(NmbTexture *, const uint64_t region[6], uint64_t level, uint64_t slice, const void *bytes, uint64_t bytes_per_row,
++                            uint64_t bytes_per_image, uint64_t length);
++    bool (*texture_get_bytes)(const NmbTexture *, void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t length,
++                              const uint64_t region[6], uint64_t level, uint64_t slice);
++    /* Optional direct IOSurface-ID import hook (NULL for m2v, populated by hakios).
++     * When non-NULL, the frontend imports an IOSurface directly by ID instead of going through no-copy host buffers. */
++    NmbTexture *(*texture_new_iosurface)(NmbDevice *, uint32_t surface_id, uint64_t plane, const struct NmbTextureDescriptor *desc,
++                                         uint64_t chroma_offset, uint64_t chroma_bytes_per_row);
++
++    NmbLibrary *(*library_new)(NmbDevice *, const void *bytes, size_t length, bool air);
++    void (*library_release)(NmbLibrary *);
++    uint32_t (*library_function_count)(const NmbLibrary *);
++    size_t (*library_function_name)(const NmbLibrary *, uint32_t index, char *out, size_t size);
++    NmbFunction *(*function_new)(NmbLibrary *, const char *name);
++    NmbFunction *(*function_new_specialized)(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
++    NmbFunction *(*function_new_zero_constants)(NmbLibrary *, const char *name);
++    void (*function_release)(NmbFunction *);
++    uint64_t (*function_type)(const NmbFunction *);
++
++    NmbComputePipeline *(*compute_pipeline_new)(NmbDevice *, NmbFunction *);
++    void (*compute_pipeline_release)(NmbComputePipeline *);
++    uint64_t (*compute_pipeline_max_threads)(const NmbComputePipeline *);
++    uint64_t (*compute_pipeline_execution_width)(const NmbComputePipeline *);
++    NmbComputePipeline *(*compute_pipeline_new_with_options)(NmbDevice *, NmbFunction *, const struct NmbPipelineOptions *);
++    NmbComputePipeline *(*compute_pipeline_new_with_descriptor)(NmbDevice *, const struct NmbComputePipelineDescriptor *, const struct NmbPipelineOptions *);
++
++    NmbRenderPipeline *(*render_pipeline_new)(NmbDevice *, const struct NmbRenderPipelineDescriptor *);
++    NmbRenderPipeline *(*render_pipeline_new_with_options)(NmbDevice *, const struct NmbRenderPipelineDescriptor *, const struct NmbPipelineOptions *);
++    void (*render_pipeline_release)(NmbRenderPipeline *);
++
++    bool (*binary_archive_add_render)(NmbBinaryArchive *, const struct NmbRenderPipelineDescriptor *);
++    bool (*binary_archive_add_compute)(NmbBinaryArchive *, NmbFunction *);
++    bool (*binary_archive_add_compute_descriptor)(NmbBinaryArchive *, const struct NmbComputePipelineDescriptor *);
++
++    NmbSampler *(*sampler_new)(NmbDevice *, const struct NmbSamplerDescriptor *);
++    void (*sampler_release)(NmbSampler *);
++
++    NmbDepthStencil *(*depth_stencil_new)(NmbDevice *, const struct NmbDepthStencilDescriptor *);
++    void (*depth_stencil_release)(NmbDepthStencil *);
++
++    NmbQueue *(*queue_new)(NmbDevice *);
++    void (*queue_release)(NmbQueue *);
++    NmbCommandBuffer *(*command_buffer_new)(NmbQueue *);
++    void (*command_buffer_release)(NmbCommandBuffer *);
++    int (*command_buffer_uses_buffer)(const NmbCommandBuffer *, const NmbBuffer *);
++    int (*command_buffer_uses_texture)(const NmbCommandBuffer *, const NmbTexture *);
++    bool (*command_buffer_on_completed)(NmbCommandBuffer *, void (*handler)(void *context), void *context);
++    bool (*command_buffer_on_scheduled)(NmbCommandBuffer *, void (*handler)(void *context), void *context);
++    bool (*command_buffer_commit)(NmbCommandBuffer *);
++    bool (*command_buffer_wait_scheduled)(NmbCommandBuffer *);
++    int (*command_buffer_wait)(NmbCommandBuffer *, uint64_t timeout_ms);
++    uint64_t (*command_buffer_status)(const NmbCommandBuffer *);
++    size_t (*command_buffer_error)(const NmbCommandBuffer *, char *out, size_t size);
++    double (*command_buffer_gpu_time)(const NmbCommandBuffer *, bool end);
++
++    NmbEvent *(*event_new)(NmbDevice *, bool shared);
++    void (*event_release)(NmbEvent *);
++    uint64_t (*shared_event_value)(const NmbEvent *);
++    bool (*shared_event_set_value)(NmbEvent *, uint64_t value);
++    bool (*shared_event_wait)(NmbEvent *, uint64_t value, uint64_t timeout_ms);
++    bool (*shared_event_notify)(NmbEvent *, uint64_t value, void (*handler)(void *context, uint64_t value), void *context);
++    bool (*command_buffer_signal_event)(NmbCommandBuffer *, NmbEvent *, uint64_t value);
++    bool (*command_buffer_wait_event)(NmbCommandBuffer *, NmbEvent *, uint64_t value);
++
++    NmbFence *(*fence_new)(NmbDevice *);
++    void (*fence_release)(NmbFence *);
++    bool (*encoder_update_fence)(NmbEncoder *, NmbFence *, uint64_t stages);
++    bool (*encoder_wait_fence)(NmbEncoder *, NmbFence *, uint64_t stages);
++
++    NmbEncoder *(*compute_encoder_new)(NmbCommandBuffer *);
++    NmbEncoder *(*blit_encoder_new)(NmbCommandBuffer *);
++    NmbEncoder *(*render_encoder_new)(NmbCommandBuffer *, const struct NmbRenderPassDescriptor *);
++    bool (*encoder_end)(NmbEncoder *);
++    void (*encoder_discard)(NmbEncoder *);
++
++    bool (*encoder_set_buffer)(NmbEncoder *, uint32_t stage, NmbBuffer *, uint64_t offset, uint32_t index);
++    bool (*encoder_set_buffer_offset)(NmbEncoder *, uint32_t stage, uint64_t offset, uint32_t index);
++    bool (*encoder_set_bytes)(NmbEncoder *, uint32_t stage, const void *bytes, size_t length, uint32_t index);
++    bool (*encoder_set_texture)(NmbEncoder *, uint32_t stage, NmbTexture *, uint32_t index);
++    bool (*encoder_set_sampler)(NmbEncoder *, uint32_t stage, NmbSampler *, uint32_t index);
++
++    bool (*compute_set_pipeline)(NmbEncoder *, NmbComputePipeline *);
++    bool (*compute_set_threadgroup_memory)(NmbEncoder *, uint32_t length, uint32_t index);
++    bool (*compute_dispatch)(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3], bool threads);
++
++    bool (*render_set_pipeline)(NmbEncoder *, NmbRenderPipeline *);
++    bool (*render_set_depth_stencil)(NmbEncoder *, NmbDepthStencil *);
++    bool (*render_set_viewport)(NmbEncoder *, const double viewport[6]);
++    bool (*render_set_scissor)(NmbEncoder *, const uint64_t rect[4]);
++    bool (*render_set_raster)(NmbEncoder *, uint64_t cull_mode, uint64_t winding, uint64_t fill_mode);
++    bool (*render_set_stencil_reference)(NmbEncoder *, uint32_t front, uint32_t back);
++    bool (*render_set_blend_color)(NmbEncoder *, const float color[4]);
++    bool (*render_set_depth_bias)(NmbEncoder *, float bias, float slope_scale, float clamp);
++    bool (*render_set_depth_clip_mode)(NmbEncoder *, uint64_t mode);
++    bool (*render_set_viewports)(NmbEncoder *, const double *viewports, uint64_t count);
++    bool (*render_set_scissors)(NmbEncoder *, const uint64_t *rects, uint64_t count);
++    bool (*render_set_line_width)(NmbEncoder *, float width);
++    bool (*render_set_visibility_mode)(NmbEncoder *, uint64_t mode, uint64_t offset);
++    bool (*render_draw)(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
++    bool (*render_draw_indexed)(NmbEncoder *, uint64_t primitive, uint32_t count, uint64_t index_type, NmbBuffer *indices, uint64_t offset,
++                                uint32_t instances, int32_t base_vertex, uint32_t base_instance);
++
++    bool (*blit_copy_buffer)(NmbEncoder *, NmbBuffer *source, uint64_t source_offset, NmbBuffer *destination, uint64_t destination_offset,
++                             uint64_t size);
++    bool (*blit_fill_buffer)(NmbEncoder *, NmbBuffer *, uint64_t start, uint64_t end, uint8_t value);
++    bool (*blit_copy_texture)(NmbEncoder *, NmbTexture *source, uint64_t source_slice, uint64_t source_level, const uint64_t source_origin[3],
++                              const uint64_t size[3], NmbTexture *destination, uint64_t destination_slice, uint64_t destination_level,
++                              const uint64_t destination_origin[3]);
++    bool (*blit_buffer_to_texture)(NmbEncoder *, NmbBuffer *source, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image,
++                                   const uint64_t size[3], NmbTexture *destination, uint64_t slice, uint64_t level, const uint64_t origin[3]);
++    bool (*blit_texture_to_buffer)(NmbEncoder *, NmbTexture *source, uint64_t slice, uint64_t level, const uint64_t origin[3],
++                                   const uint64_t size[3], NmbBuffer *destination, uint64_t offset, uint64_t bytes_per_row,
++                                   uint64_t bytes_per_image);
++    bool (*blit_generate_mipmaps)(NmbEncoder *, NmbTexture *);
++};
++
++#if defined(__GNUC__) || defined(__clang__)
++#define NMB_RT_MAYBE_UNUSED __attribute__((unused))
++#else
++#define NMB_RT_MAYBE_UNUSED
++#endif
++
++/* Exact whitespace-delimited token check in kern.bootargs (e.g., "guamp-hmetal=1"). */
++static inline NMB_RT_MAYBE_UNUSED bool nmb_bootargs_has_flag(const char *boot_args, const char *token) {
++    if (!boot_args || !token || !token[0]) return false;
++    const size_t tlen = strlen(token);
++    const char *p = boot_args;
++    while (*p) {
++        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
++        if (!*p) break;
++        const char *start = p;
++        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
++        if ((size_t)(p - start) == tlen && memcmp(start, token, tlen) == 0) return true;
++    }
++    return false;
++}
++
++/* Backend selection gate:
++ *   - Default OFF (NMB_BACKEND_M2V) for every process and every boot.
++ *   - Opt-in NMB_BACKEND_HAKIOS ONLY when proc_name is exactly "backboardd" AND
++ *     either env GUAMP_HMETAL is set to a non-zero integer, or (when GUAMP_HMETAL is
++ *     unset/empty) boot_args contains the standalone token "guamp-hmetal=1".
++ *   - Setting GUAMP_HMETAL=0 explicitly forces m2v even if guamp-hmetal=1 is in boot_args.
++ */
++static inline NMB_RT_MAYBE_UNUSED enum NmbBackendKind nmb_runtime_select_backend(const char *proc_name, const char *env_hmetal, const char *boot_args) {
++    if (!proc_name || strcmp(proc_name, "backboardd") != 0) return NMB_BACKEND_M2V;
++    if (env_hmetal && env_hmetal[0] != '\0') {
++        char *end = NULL;
++        unsigned long val = strtoul(env_hmetal, &end, 0);
++        return (end != env_hmetal && val != 0) ? NMB_BACKEND_HAKIOS : NMB_BACKEND_M2V;
++    }
++    if (nmb_bootargs_has_flag(boot_args, "guamp-hmetal=1")) return NMB_BACKEND_HAKIOS;
++    return NMB_BACKEND_M2V;
++}
++
++#ifndef NMB_RUNTIME_NO_M2V
++static inline NMB_RT_MAYBE_UNUSED const struct NmbRuntimeOps *nmb_runtime_m2v_ops(void) {
++    static const struct NmbRuntimeOps kM2vOps = {
++        NMB_BACKEND_M2V,
++        "m2v",
++        nmb_last_error,
++        nmb_fixture_air,
++        nmb_function_constant_air,
++        nmb_device_open,
++        nmb_device_release,
++        nmb_device_name,
++        nmb_device_max_buffer_length,
++        nmb_device_work_stats,
++        nmb_copy_census,
++        nmb_phase_timings,
++        nmb_device_memory_census,
++        nmb_runtime_build,
++        nmb_device_texture_counts,
++        nmb_device_partial_counts,
++        nmb_no_copy_remaps,
++        nmb_device_shader_cache_stats,
++        nmb_last_warning,
++        nmb_device_max_threads_per_threadgroup,
++        nmb_device_answer_selector,
++        nmb_device_answer,
++        nmb_device_vendor_name,
++        nmb_device_family_waivers,
++        nmb_device_linear_bytes_per_row,
++        nmb_binary_archive_new,
++        nmb_binary_archive_release,
++        nmb_binary_archive_serialize,
++        nmb_buffer_new,
++        nmb_buffer_new_no_copy,
++        nmb_buffer_new_no_copy_releasing,
++        nmb_buffer_release,
++        nmb_buffer_contents,
++        nmb_buffer_length,
++        nmb_buffer_gpu_address,
++        nmb_buffer_set_purgeable_state,
++        nmb_heap_new,
++        nmb_heap_release,
++        nmb_heap_size,
++        nmb_heap_used_size,
++        nmb_heap_allocated_size,
++        nmb_heap_max_available_size,
++        nmb_heap_set_purgeable_state,
++        nmb_heap_new_buffer,
++        nmb_heap_new_texture,
++        nmb_texture_new,
++        nmb_texture_new_on_buffer,
++        nmb_texture_new_on_surface,
++        nmb_texture_new_linear,
++        nmb_texture_new_view,
++        nmb_texture_set_purgeable_state,
++        nmb_texture_release,
++        nmb_texture_describe,
++        nmb_texture_replace,
++        nmb_texture_get_bytes,
++        NULL, /* texture_new_iosurface: m2v uses surfaceBuffer + texture_new_on_buffer/surface */
++        nmb_library_new,
++        nmb_library_release,
++        nmb_library_function_count,
++        nmb_library_function_name,
++        nmb_function_new,
++        nmb_function_new_specialized,
++        nmb_function_new_zero_constants,
++        nmb_function_release,
++        nmb_function_type,
++        nmb_compute_pipeline_new,
++        nmb_compute_pipeline_release,
++        nmb_compute_pipeline_max_threads,
++        nmb_compute_pipeline_execution_width,
++        nmb_compute_pipeline_new_with_options,
++        nmb_compute_pipeline_new_with_descriptor,
++        nmb_render_pipeline_new,
++        nmb_render_pipeline_new_with_options,
++        nmb_render_pipeline_release,
++        nmb_binary_archive_add_render,
++        nmb_binary_archive_add_compute,
++        nmb_binary_archive_add_compute_descriptor,
++        nmb_sampler_new,
++        nmb_sampler_release,
++        nmb_depth_stencil_new,
++        nmb_depth_stencil_release,
++        nmb_queue_new,
++        nmb_queue_release,
++        nmb_command_buffer_new,
++        nmb_command_buffer_release,
++        nmb_command_buffer_uses_buffer,
++        nmb_command_buffer_uses_texture,
++        nmb_command_buffer_on_completed,
++        nmb_command_buffer_on_scheduled,
++        nmb_command_buffer_commit,
++        nmb_command_buffer_wait_scheduled,
++        nmb_command_buffer_wait,
++        nmb_command_buffer_status,
++        nmb_command_buffer_error,
++        nmb_command_buffer_gpu_time,
++        nmb_event_new,
++        nmb_event_release,
++        nmb_shared_event_value,
++        nmb_shared_event_set_value,
++        nmb_shared_event_wait,
++        nmb_shared_event_notify,
++        nmb_command_buffer_signal_event,
++        nmb_command_buffer_wait_event,
++        nmb_fence_new,
++        nmb_fence_release,
++        nmb_encoder_update_fence,
++        nmb_encoder_wait_fence,
++        nmb_compute_encoder_new,
++        nmb_blit_encoder_new,
++        nmb_render_encoder_new,
++        nmb_encoder_end,
++        nmb_encoder_discard,
++        nmb_encoder_set_buffer,
++        nmb_encoder_set_buffer_offset,
++        nmb_encoder_set_bytes,
++        nmb_encoder_set_texture,
++        nmb_encoder_set_sampler,
++        nmb_compute_set_pipeline,
++        nmb_compute_set_threadgroup_memory,
++        nmb_compute_dispatch,
++        nmb_render_set_pipeline,
++        nmb_render_set_depth_stencil,
++        nmb_render_set_viewport,
++        nmb_render_set_scissor,
++        nmb_render_set_raster,
++        nmb_render_set_stencil_reference,
++        nmb_render_set_blend_color,
++        nmb_render_set_depth_bias,
++        nmb_render_set_depth_clip_mode,
++        nmb_render_set_viewports,
++        nmb_render_set_scissors,
++        nmb_render_set_line_width,
++        nmb_render_set_visibility_mode,
++        nmb_render_draw,
++        nmb_render_draw_indexed,
++        nmb_blit_copy_buffer,
++        nmb_blit_fill_buffer,
++        nmb_blit_copy_texture,
++        nmb_blit_buffer_to_texture,
++        nmb_blit_texture_to_buffer,
++        nmb_blit_generate_mipmaps,
++    };
++    return &kM2vOps;
++}
++#endif
++
++#if defined(NMB_WITH_HAKIOS_RUNTIME) && NMB_WITH_HAKIOS_RUNTIME
++const struct NmbRuntimeOps *nmb_hakios_runtime_ops(void);
++#else
++static inline NMB_RT_MAYBE_UNUSED const struct NmbRuntimeOps *nmb_hakios_runtime_ops(void) { return NULL; }
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* NATIVE_METAL_RUNTIME_H */
+diff --git a/bridge/NativeMetalRuntimeDispatch.h b/bridge/NativeMetalRuntimeDispatch.h
+new file mode 100644
+index 0000000..368b31a
+--- /dev/null
++++ b/bridge/NativeMetalRuntimeDispatch.h
+@@ -0,0 +1,166 @@
++/* SPDX-License-Identifier: MIT */
++/* Scoped dispatch macros for NativeBridgeMetalFrontend.mm: routes every nmb_* call
++ * through the active NmbRuntimeOps table returned by nmb_ops() without rewriting
++ * every call site in the frontend. Must be included AFTER bridge/NativeMetalRuntime.h
++ * and the definition of nmb_ops(). */
++#ifndef NATIVE_METAL_RUNTIME_DISPATCH_H
++#define NATIVE_METAL_RUNTIME_DISPATCH_H
++
++#define nmb_last_error(...) (nmb_ops()->last_error(__VA_ARGS__))
++#define nmb_fixture_air(...) (nmb_ops()->fixture_air(__VA_ARGS__))
++#define nmb_function_constant_air(...) (nmb_ops()->function_constant_air(__VA_ARGS__))
++
++#define nmb_device_open(...) (nmb_ops()->device_open(__VA_ARGS__))
++#define nmb_device_release(...) (nmb_ops()->device_release(__VA_ARGS__))
++#define nmb_device_name(...) (nmb_ops()->device_name(__VA_ARGS__))
++#define nmb_device_max_buffer_length(...) (nmb_ops()->device_max_buffer_length(__VA_ARGS__))
++#define nmb_device_work_stats(...) (nmb_ops()->device_work_stats(__VA_ARGS__))
++#define nmb_copy_census(...) (nmb_ops()->copy_census(__VA_ARGS__))
++#define nmb_phase_timings(...) (nmb_ops()->phase_timings(__VA_ARGS__))
++#define nmb_device_memory_census(...) (nmb_ops()->device_memory_census(__VA_ARGS__))
++#define nmb_runtime_build(...) (nmb_ops()->runtime_build(__VA_ARGS__))
++#define nmb_device_texture_counts(...) (nmb_ops()->device_texture_counts(__VA_ARGS__))
++#define nmb_device_partial_counts(...) (nmb_ops()->device_partial_counts(__VA_ARGS__))
++#define nmb_no_copy_remaps(...) (nmb_ops()->no_copy_remaps(__VA_ARGS__))
++#define nmb_device_shader_cache_stats(...) (nmb_ops()->device_shader_cache_stats(__VA_ARGS__))
++#define nmb_last_warning(...) (nmb_ops()->last_warning(__VA_ARGS__))
++#define nmb_device_max_threads_per_threadgroup(...) (nmb_ops()->device_max_threads_per_threadgroup(__VA_ARGS__))
++#define nmb_device_answer_selector(...) (nmb_ops()->device_answer_selector(__VA_ARGS__))
++#define nmb_device_answer(...) (nmb_ops()->device_answer(__VA_ARGS__))
++#define nmb_device_vendor_name(...) (nmb_ops()->device_vendor_name(__VA_ARGS__))
++#define nmb_device_family_waivers(...) (nmb_ops()->device_family_waivers(__VA_ARGS__))
++#define nmb_device_linear_bytes_per_row(...) (nmb_ops()->device_linear_bytes_per_row(__VA_ARGS__))
++
++#define nmb_binary_archive_new(...) (nmb_ops()->binary_archive_new(__VA_ARGS__))
++#define nmb_binary_archive_release(...) (nmb_ops()->binary_archive_release(__VA_ARGS__))
++#define nmb_binary_archive_serialize(...) (nmb_ops()->binary_archive_serialize(__VA_ARGS__))
++#define nmb_binary_archive_add_render(...) (nmb_ops()->binary_archive_add_render(__VA_ARGS__))
++#define nmb_binary_archive_add_compute(...) (nmb_ops()->binary_archive_add_compute(__VA_ARGS__))
++#define nmb_binary_archive_add_compute_descriptor(...) (nmb_ops()->binary_archive_add_compute_descriptor(__VA_ARGS__))
++
++#define nmb_buffer_new(...) (nmb_ops()->buffer_new(__VA_ARGS__))
++#define nmb_buffer_new_no_copy(...) (nmb_ops()->buffer_new_no_copy(__VA_ARGS__))
++#define nmb_buffer_new_no_copy_releasing(...) (nmb_ops()->buffer_new_no_copy_releasing(__VA_ARGS__))
++#define nmb_buffer_release(...) (nmb_ops()->buffer_release(__VA_ARGS__))
++#define nmb_buffer_contents(...) (nmb_ops()->buffer_contents(__VA_ARGS__))
++#define nmb_buffer_length(...) (nmb_ops()->buffer_length(__VA_ARGS__))
++#define nmb_buffer_gpu_address(...) (nmb_ops()->buffer_gpu_address(__VA_ARGS__))
++#define nmb_buffer_set_purgeable_state(...) (nmb_ops()->buffer_set_purgeable_state(__VA_ARGS__))
++
++#define nmb_heap_new(...) (nmb_ops()->heap_new(__VA_ARGS__))
++#define nmb_heap_release(...) (nmb_ops()->heap_release(__VA_ARGS__))
++#define nmb_heap_size(...) (nmb_ops()->heap_size(__VA_ARGS__))
++#define nmb_heap_used_size(...) (nmb_ops()->heap_used_size(__VA_ARGS__))
++#define nmb_heap_allocated_size(...) (nmb_ops()->heap_allocated_size(__VA_ARGS__))
++#define nmb_heap_max_available_size(...) (nmb_ops()->heap_max_available_size(__VA_ARGS__))
++#define nmb_heap_set_purgeable_state(...) (nmb_ops()->heap_set_purgeable_state(__VA_ARGS__))
++#define nmb_heap_new_buffer(...) (nmb_ops()->heap_new_buffer(__VA_ARGS__))
++#define nmb_heap_new_texture(...) (nmb_ops()->heap_new_texture(__VA_ARGS__))
++
++#define nmb_texture_new(...) (nmb_ops()->texture_new(__VA_ARGS__))
++#define nmb_texture_new_on_buffer(...) (nmb_ops()->texture_new_on_buffer(__VA_ARGS__))
++#define nmb_texture_new_on_surface(...) (nmb_ops()->texture_new_on_surface(__VA_ARGS__))
++#define nmb_texture_new_linear(...) (nmb_ops()->texture_new_linear(__VA_ARGS__))
++#define nmb_texture_new_view(...) (nmb_ops()->texture_new_view(__VA_ARGS__))
++#define nmb_texture_set_purgeable_state(...) (nmb_ops()->texture_set_purgeable_state(__VA_ARGS__))
++#define nmb_texture_release(...) (nmb_ops()->texture_release(__VA_ARGS__))
++#define nmb_texture_describe(...) (nmb_ops()->texture_describe(__VA_ARGS__))
++#define nmb_texture_replace(...) (nmb_ops()->texture_replace(__VA_ARGS__))
++#define nmb_texture_get_bytes(...) (nmb_ops()->texture_get_bytes(__VA_ARGS__))
++
++#define nmb_library_new(...) (nmb_ops()->library_new(__VA_ARGS__))
++#define nmb_library_release(...) (nmb_ops()->library_release(__VA_ARGS__))
++#define nmb_library_function_count(...) (nmb_ops()->library_function_count(__VA_ARGS__))
++#define nmb_library_function_name(...) (nmb_ops()->library_function_name(__VA_ARGS__))
++#define nmb_function_new(...) (nmb_ops()->function_new(__VA_ARGS__))
++#define nmb_function_new_specialized(...) (nmb_ops()->function_new_specialized(__VA_ARGS__))
++#define nmb_function_new_zero_constants(...) (nmb_ops()->function_new_zero_constants(__VA_ARGS__))
++#define nmb_function_release(...) (nmb_ops()->function_release(__VA_ARGS__))
++#define nmb_function_type(...) (nmb_ops()->function_type(__VA_ARGS__))
++
++#define nmb_compute_pipeline_new(...) (nmb_ops()->compute_pipeline_new(__VA_ARGS__))
++#define nmb_compute_pipeline_release(...) (nmb_ops()->compute_pipeline_release(__VA_ARGS__))
++#define nmb_compute_pipeline_max_threads(...) (nmb_ops()->compute_pipeline_max_threads(__VA_ARGS__))
++#define nmb_compute_pipeline_execution_width(...) (nmb_ops()->compute_pipeline_execution_width(__VA_ARGS__))
++#define nmb_compute_pipeline_new_with_options(...) (nmb_ops()->compute_pipeline_new_with_options(__VA_ARGS__))
++#define nmb_compute_pipeline_new_with_descriptor(...) (nmb_ops()->compute_pipeline_new_with_descriptor(__VA_ARGS__))
++
++#define nmb_render_pipeline_new(...) (nmb_ops()->render_pipeline_new(__VA_ARGS__))
++#define nmb_render_pipeline_new_with_options(...) (nmb_ops()->render_pipeline_new_with_options(__VA_ARGS__))
++#define nmb_render_pipeline_release(...) (nmb_ops()->render_pipeline_release(__VA_ARGS__))
++
++#define nmb_sampler_new(...) (nmb_ops()->sampler_new(__VA_ARGS__))
++#define nmb_sampler_release(...) (nmb_ops()->sampler_release(__VA_ARGS__))
++
++#define nmb_depth_stencil_new(...) (nmb_ops()->depth_stencil_new(__VA_ARGS__))
++#define nmb_depth_stencil_release(...) (nmb_ops()->depth_stencil_release(__VA_ARGS__))
++
++#define nmb_queue_new(...) (nmb_ops()->queue_new(__VA_ARGS__))
++#define nmb_queue_release(...) (nmb_ops()->queue_release(__VA_ARGS__))
++#define nmb_command_buffer_new(...) (nmb_ops()->command_buffer_new(__VA_ARGS__))
++#define nmb_command_buffer_release(...) (nmb_ops()->command_buffer_release(__VA_ARGS__))
++#define nmb_command_buffer_uses_buffer(...) (nmb_ops()->command_buffer_uses_buffer(__VA_ARGS__))
++#define nmb_command_buffer_uses_texture(...) (nmb_ops()->command_buffer_uses_texture(__VA_ARGS__))
++#define nmb_command_buffer_on_completed(...) (nmb_ops()->command_buffer_on_completed(__VA_ARGS__))
++#define nmb_command_buffer_on_scheduled(...) (nmb_ops()->command_buffer_on_scheduled(__VA_ARGS__))
++#define nmb_command_buffer_commit(...) (nmb_ops()->command_buffer_commit(__VA_ARGS__))
++#define nmb_command_buffer_wait_scheduled(...) (nmb_ops()->command_buffer_wait_scheduled(__VA_ARGS__))
++#define nmb_command_buffer_wait(...) (nmb_ops()->command_buffer_wait(__VA_ARGS__))
++#define nmb_command_buffer_status(...) (nmb_ops()->command_buffer_status(__VA_ARGS__))
++#define nmb_command_buffer_error(...) (nmb_ops()->command_buffer_error(__VA_ARGS__))
++#define nmb_command_buffer_gpu_time(...) (nmb_ops()->command_buffer_gpu_time(__VA_ARGS__))
++
++#define nmb_event_new(...) (nmb_ops()->event_new(__VA_ARGS__))
++#define nmb_event_release(...) (nmb_ops()->event_release(__VA_ARGS__))
++#define nmb_shared_event_value(...) (nmb_ops()->shared_event_value(__VA_ARGS__))
++#define nmb_shared_event_set_value(...) (nmb_ops()->shared_event_set_value(__VA_ARGS__))
++#define nmb_shared_event_wait(...) (nmb_ops()->shared_event_wait(__VA_ARGS__))
++#define nmb_shared_event_notify(...) (nmb_ops()->shared_event_notify(__VA_ARGS__))
++#define nmb_command_buffer_signal_event(...) (nmb_ops()->command_buffer_signal_event(__VA_ARGS__))
++#define nmb_command_buffer_wait_event(...) (nmb_ops()->command_buffer_wait_event(__VA_ARGS__))
++
++#define nmb_fence_new(...) (nmb_ops()->fence_new(__VA_ARGS__))
++#define nmb_fence_release(...) (nmb_ops()->fence_release(__VA_ARGS__))
++#define nmb_encoder_update_fence(...) (nmb_ops()->encoder_update_fence(__VA_ARGS__))
++#define nmb_encoder_wait_fence(...) (nmb_ops()->encoder_wait_fence(__VA_ARGS__))
++
++#define nmb_compute_encoder_new(...) (nmb_ops()->compute_encoder_new(__VA_ARGS__))
++#define nmb_blit_encoder_new(...) (nmb_ops()->blit_encoder_new(__VA_ARGS__))
++#define nmb_render_encoder_new(...) (nmb_ops()->render_encoder_new(__VA_ARGS__))
++#define nmb_encoder_end(...) (nmb_ops()->encoder_end(__VA_ARGS__))
++#define nmb_encoder_discard(...) (nmb_ops()->encoder_discard(__VA_ARGS__))
++
++#define nmb_encoder_set_buffer(...) (nmb_ops()->encoder_set_buffer(__VA_ARGS__))
++#define nmb_encoder_set_buffer_offset(...) (nmb_ops()->encoder_set_buffer_offset(__VA_ARGS__))
++#define nmb_encoder_set_bytes(...) (nmb_ops()->encoder_set_bytes(__VA_ARGS__))
++#define nmb_encoder_set_texture(...) (nmb_ops()->encoder_set_texture(__VA_ARGS__))
++#define nmb_encoder_set_sampler(...) (nmb_ops()->encoder_set_sampler(__VA_ARGS__))
++
++#define nmb_compute_set_pipeline(...) (nmb_ops()->compute_set_pipeline(__VA_ARGS__))
++#define nmb_compute_set_threadgroup_memory(...) (nmb_ops()->compute_set_threadgroup_memory(__VA_ARGS__))
++#define nmb_compute_dispatch(...) (nmb_ops()->compute_dispatch(__VA_ARGS__))
++
++#define nmb_render_set_pipeline(...) (nmb_ops()->render_set_pipeline(__VA_ARGS__))
++#define nmb_render_set_depth_stencil(...) (nmb_ops()->render_set_depth_stencil(__VA_ARGS__))
++#define nmb_render_set_viewport(...) (nmb_ops()->render_set_viewport(__VA_ARGS__))
++#define nmb_render_set_scissor(...) (nmb_ops()->render_set_scissor(__VA_ARGS__))
++#define nmb_render_set_raster(...) (nmb_ops()->render_set_raster(__VA_ARGS__))
++#define nmb_render_set_stencil_reference(...) (nmb_ops()->render_set_stencil_reference(__VA_ARGS__))
++#define nmb_render_set_blend_color(...) (nmb_ops()->render_set_blend_color(__VA_ARGS__))
++#define nmb_render_set_depth_bias(...) (nmb_ops()->render_set_depth_bias(__VA_ARGS__))
++#define nmb_render_set_depth_clip_mode(...) (nmb_ops()->render_set_depth_clip_mode(__VA_ARGS__))
++#define nmb_render_set_viewports(...) (nmb_ops()->render_set_viewports(__VA_ARGS__))
++#define nmb_render_set_scissors(...) (nmb_ops()->render_set_scissors(__VA_ARGS__))
++#define nmb_render_set_line_width(...) (nmb_ops()->render_set_line_width(__VA_ARGS__))
++#define nmb_render_set_visibility_mode(...) (nmb_ops()->render_set_visibility_mode(__VA_ARGS__))
++#define nmb_render_draw(...) (nmb_ops()->render_draw(__VA_ARGS__))
++#define nmb_render_draw_indexed(...) (nmb_ops()->render_draw_indexed(__VA_ARGS__))
++
++#define nmb_blit_copy_buffer(...) (nmb_ops()->blit_copy_buffer(__VA_ARGS__))
++#define nmb_blit_fill_buffer(...) (nmb_ops()->blit_fill_buffer(__VA_ARGS__))
++#define nmb_blit_copy_texture(...) (nmb_ops()->blit_copy_texture(__VA_ARGS__))
++#define nmb_blit_buffer_to_texture(...) (nmb_ops()->blit_buffer_to_texture(__VA_ARGS__))
++#define nmb_blit_texture_to_buffer(...) (nmb_ops()->blit_texture_to_buffer(__VA_ARGS__))
++#define nmb_blit_generate_mipmaps(...) (nmb_ops()->blit_generate_mipmaps(__VA_ARGS__))
++
++#endif /* NATIVE_METAL_RUNTIME_DISPATCH_H */

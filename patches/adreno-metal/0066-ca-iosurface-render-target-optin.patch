@@ -1,0 +1,104 @@
+guamp: opt-in RenderTarget augmentation on ShaderRead-only IOSurfaces (GUAMP_CA_RENDER_TARGET_IOSURFACE=1, 0066)
+
+Clean-room opt-in implementation (default off, enabled via guamp-m2v-env): when CoreAnimation
+imports a single-plane color IOSurface texture with ShaderRead usage and without RenderTarget,
+augments the descriptor with MTLTextureUsageRenderTarget for allowlisted uncompressed color
+formats so the runtime can render directly into it instead of routing through shadow stand-in
+copies (avoids snapshot copy overhead and stale-copy glitches). Automatically falls back to
+the unmodified descriptor if the runtime refuses the augmented texture.
+
+
+diff --git a/GuampF0Perf.h b/GuampF0Perf.h
+index 0312484..7973868 100644
+--- a/GuampF0Perf.h
++++ b/GuampF0Perf.h
+@@ -282,4 +282,40 @@ inline void CommandLabelWork::attributeGpuUs(LabelStatsTable &table, uint64_t gp
+     }
+ }
+ 
++
++// ---- Opt-in IOSurface RenderTarget augmentation (0066) ----
++// Standard Metal MTLTextureUsage bitmask values.
++static constexpr uint64_t kMtlTextureUsageShaderRead = 0x1ull;
++static constexpr uint64_t kMtlTextureUsageRenderTarget = 0x4ull;
++
++// Explicit allowlist of uncompressed, single-plane, color-renderable Metal pixel formats
++// safe to augment with MTLTextureUsageRenderTarget on Adreno 610 / Turnip linear surfaces.
++inline bool formatAllowsIosurfaceRenderTarget(uint64_t mtlPixelFormat) {
++    switch (mtlPixelFormat) {
++        case 10:  // MTLPixelFormatR8Unorm
++        case 25:  // MTLPixelFormatR16Float
++        case 30:  // MTLPixelFormatRG8Unorm
++        case 65:  // MTLPixelFormatRG16Float
++        case 70:  // MTLPixelFormatRGBA8Unorm
++        case 71:  // MTLPixelFormatRGBA8Unorm_sRGB
++        case 80:  // MTLPixelFormatBGRA8Unorm
++        case 81:  // MTLPixelFormatBGRA8Unorm_sRGB
++        case 90:  // MTLPixelFormatRGB10A2Unorm
++        case 94:  // MTLPixelFormatBGR10A2Unorm
++        case 115: // MTLPixelFormatRGBA16Float
++            return true;
++        default:
++            return false;
++    }
++}
++
++inline bool shouldAugmentIosurfaceRenderTarget(bool enabled, size_t planes,
++                                               uint64_t pixelFormat, uint64_t usage) {
++    if (!enabled) return false;
++    if (planes >= 2) return false;
++    if ((usage & kMtlTextureUsageRenderTarget) != 0) return false;
++    if ((usage & kMtlTextureUsageShaderRead) == 0) return false;
++    return formatAllowsIosurfaceRenderTarget(pixelFormat);
++}
++
+ } // namespace guamp_f0
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index ddb86d3..4789e7a 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -78,6 +78,9 @@ static bool gFnOn=true;
+ // guamp 0065 (GUAMP_GPU_LABEL_STATS=1|2, opt-in, default off): per-pipeline-label GPU/CPU timing breakdown.
+ static unsigned gF0LabelStatsMode=0;
+ static guamp_f0::LabelStatsTable gF0LabelStats;
++// guamp 0066 (GUAMP_CA_RENDER_TARGET_IOSURFACE=1, opt-in, default off): augment ShaderRead-only IOSurfaces with RenderTarget.
++static bool gF0RtIosurfaceOn=false;
++static std::atomic<uint64_t> gF0RtAugmented,gF0RtFallback;
+ static std::mutex gFnLock;
+ static char gFnNames[kFnSlots][16];
+ static std::atomic<unsigned> gFnCount;
+@@ -2962,7 +2965,16 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);
+  gTimeCreate.add(imported);
+  if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+- NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
++ NBTexture *texture=nil;
++ if(planes>=2) {
++  texture=textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row);
++ } else if(guamp_f0::shouldAugmentIosurfaceRenderTarget(gF0RtIosurfaceOn,planes,(uint64_t)d.pixelFormat,(uint64_t)d.usage)) {   // guamp 0066
++  MTLTextureDescriptor *aug=[d copy];aug.usage=d.usage|MTLTextureUsageRenderTarget;
++  texture=textureOnBuffer(buffer,aug,start-(uintptr_t)base,row,true);
++  if(texture){gF0RtAugmented++;}else{gF0RtFallback++;texture=textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);}
++ } else {
++  texture=textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
++ }
+  // Each kind of texture over a surface once in the journal ("T" lines): its size, format, usage and storage, the surface's pixel format,
+  // rows and allocation, and whether the runtime made it, so that its messages.log notices (a shadowed texture's copies) meet their surface.
+  {
+@@ -3204,6 +3216,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  if(const char *v=getenv("NMB_FN_ROW"))gFnOn=strcmp(v,"0")!=0;   // guamp 0063
+  gF0LabelStatsMode=guamp_f0::parseEnvMode("GUAMP_GPU_LABEL_STATS");   // guamp 0065
++ gF0RtIosurfaceOn=guamp_f0::parseEnvFlag("GUAMP_CA_RENDER_TARGET_IOSURFACE");   // guamp 0066
+  // Turnip's printed GPU trace (the plugin's NativeTurnipTrace) goes beside the journal, which the board exports; without it an earlier
+  // boot's trace is removed (the cache directory persists, and 14 MiB of it overflowed the reader's 32 MiB export copy).
+  if(cache && getenv("NMB_GPU_TRACE")){
+@@ -3504,6 +3517,8 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
+     if(gF0LabelStatsMode>=2)NBLOG(@"native-metal: %s",lsRows[i]);
+    }
+   }
++  // guamp 0066 (GUAMP_CA_RENDER_TARGET_IOSURFACE=1): F0 status row (augmented/fallback counts).
++  if(gF0RtIosurfaceOn)row("F0 rt=%llu/%llu",(unsigned long long)gF0RtAugmented.load(),(unsigned long long)gF0RtFallback.load());
+   HeavyCommit heavy[5];
+   memcpy(heavy,w.heavy,sizeof heavy);
+   std::sort(heavy,heavy+5,[](const HeavyCommit &a,const HeavyCommit &b){return a.gpu>b.gpu;});

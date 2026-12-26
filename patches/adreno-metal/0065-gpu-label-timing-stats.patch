@@ -1,0 +1,474 @@
+guamp: per-pipeline-label GPU/CPU timing breakdown (GUAMP_GPU_LABEL_STATS=1|2, 0065)
+
+Opt-in per-pipeline-label timing instrumentation for Phase F0 on Adreno 610 (default off).
+When GUAMP_GPU_LABEL_STATS=1 (or =2 to also mirror to NBLOG), tracks both render and compute
+pipelines by normalized label (fragment/compute function name, pipeline label, or vertex
+function), measuring exact CPU encode time, pass/dispatch counts, kpx area, exact solo GPU
+time (command buffers with a single active label), and pixel-area-weighted GPU time across
+multi-label command buffers. Emits up to 4 compact LS0..LS3 telemetry rows right after FT.
+
+
+diff --git a/GuampF0Perf.h b/GuampF0Perf.h
+new file mode 100644
+index 0000000..0312484
+--- /dev/null
++++ b/GuampF0Perf.h
+@@ -0,0 +1,285 @@
++// SPDX-License-Identifier: MIT
++// Clean-room Phase F0 performance instrumentation and opt-in CoreAnimation fast paths
++// for guamp (Motorola Moto G9 Play, Adreno 610) on AdrenoMetal + metal2vulkan + Turnip.
++// Every switch is opt-in and off by default unless enabled via environment / guamp-m2v-env.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++
++namespace guamp_f0 {
++
++static constexpr unsigned kMaxLabelSlots = 32;
++
++inline unsigned parseEnvMode(const char *name) {
++    if (!name) return 0;
++    const char *v = std::getenv(name);
++    if (!v || !v[0]) return 0;
++    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "no") == 0) return 0;
++    if (std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "yes") == 0) return 1;
++    char *end = nullptr;
++    unsigned long parsed = std::strtoul(v, &end, 0);
++    if (end == v) return 0;
++    return parsed > 255ul ? 255u : static_cast<unsigned>(parsed);
++}
++
++inline bool parseEnvFlag(const char *name) {
++    return parseEnvMode(name) != 0;
++}
++
++// Normalizes a pipeline identifier (fragment/compute function name, pipeline label, or vertex
++// function name) into a compact 23-char telemetry label.
++inline void normalizeLabel(const char *fnName, const char *label, const char *vertName,
++                           bool isCompute, char out[24]) {
++    std::string raw;
++    if (fnName && fnName[0]) {
++        raw = fnName;
++    } else if (label && label[0]) {
++        raw = label;
++        const char *caPrefix = "com.apple.coreanimation.";
++        const size_t caLen = std::strlen(caPrefix);
++        if (raw.compare(0, caLen, caPrefix) == 0) raw.erase(0, caLen);
++    } else if (vertName && vertName[0]) {
++        raw = std::string("v:") + vertName;
++    } else {
++        raw = isCompute ? "compute" : "unnamed";
++    }
++
++    static const char *const kDropSuffixes[] = {"_frag", "_lph", "_lpf", "_kernel"};
++    for (const char *cut : kDropSuffixes) {
++        const size_t cutLen = std::strlen(cut);
++        for (size_t pos = raw.find(cut); pos != std::string::npos; pos = raw.find(cut)) {
++            raw.erase(pos, cutLen);
++        }
++    }
++    if (raw.empty()) raw = isCompute ? "compute" : "unnamed";
++    if (isCompute) raw.insert(0, "c:");
++    for (char &ch : raw) {
++        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') ch = '_';
++    }
++    if (raw.size() > 23) raw.resize(23);
++    std::memcpy(out, raw.c_str(), raw.size() + 1);
++}
++
++struct LabelSnapshot {
++    uint64_t draws = 0;
++    uint64_t passes = 0;
++    uint64_t kpx = 0;
++    uint64_t cpuUs = 0;
++    uint64_t gpuUs = 0;
++    uint64_t gpuSoloUs = 0;
++    uint64_t gpuSoloCount = 0;
++};
++
++class LabelStatsTable;
++
++// Embedded per-command-buffer tracker (fixed size, zero heap allocations).
++struct CommandLabelWork {
++    uint32_t weight[kMaxLabelSlots]{};
++    uint32_t totalWeight = 0;
++    uint32_t distinctCount = 0;
++    int soloSlot = 0; // 1-based when distinctCount == 1
++
++    void reset() {
++        std::memset(weight, 0, sizeof(weight));
++        totalWeight = 0;
++        distinctCount = 0;
++        soloSlot = 0;
++    }
++
++    void recordWork(int slot, uint32_t passWeightKpx) {
++        if (slot <= 0 || static_cast<unsigned>(slot) > kMaxLabelSlots) return;
++        const unsigned idx = static_cast<unsigned>(slot - 1);
++        const uint32_t w = passWeightKpx > 0 ? passWeightKpx : 1u;
++        if (weight[idx] == 0) {
++            distinctCount++;
++            soloSlot = (distinctCount == 1) ? slot : 0;
++        }
++        const uint64_t nextW = static_cast<uint64_t>(weight[idx]) + w;
++        weight[idx] = nextW > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(nextW);
++        const uint64_t nextTotal = static_cast<uint64_t>(totalWeight) + w;
++        totalWeight = nextTotal > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(nextTotal);
++    }
++
++    void attributeGpuUs(LabelStatsTable &table, uint64_t gpuUs) const;
++};
++
++class LabelStatsTable {
++public:
++    struct SlotCounters {
++        std::atomic<uint64_t> draws{0};
++        std::atomic<uint64_t> passes{0};
++        std::atomic<uint64_t> kpx{0};
++        std::atomic<uint64_t> cpuUs{0};
++        std::atomic<uint64_t> gpuUs{0};
++        std::atomic<uint64_t> gpuSoloUs{0};
++        std::atomic<uint64_t> gpuSoloCount{0};
++    };
++
++    int slotFor(const char *fnName, const char *label, const char *vertName, bool isCompute) {
++        char norm[24];
++        normalizeLabel(fnName, label, vertName, isCompute, norm);
++        std::lock_guard<std::mutex> guard(lock_);
++        const unsigned have = count_.load(std::memory_order_relaxed);
++        for (unsigned i = 0; i < have; ++i) {
++            if (std::strcmp(names_[i], norm) == 0) return static_cast<int>(i + 1);
++        }
++        if (have >= kMaxLabelSlots) return 0;
++        std::memcpy(names_[have], norm, std::strlen(norm) + 1);
++        count_.store(have + 1, std::memory_order_release);
++        return static_cast<int>(have + 1);
++    }
++
++    void recordDraw(int slot, uint32_t &encoderSeenMask, uint32_t passKpx, uint64_t cpuUs,
++                    CommandLabelWork &cbWork) {
++        if (slot <= 0 || static_cast<unsigned>(slot) > kMaxLabelSlots) return;
++        const unsigned idx = static_cast<unsigned>(slot - 1);
++        slots_[idx].draws.fetch_add(1, std::memory_order_relaxed);
++        slots_[idx].cpuUs.fetch_add(cpuUs, std::memory_order_relaxed);
++        const uint32_t bit = 1u << idx;
++        if ((encoderSeenMask & bit) == 0) {
++            encoderSeenMask |= bit;
++            slots_[idx].passes.fetch_add(1, std::memory_order_relaxed);
++            slots_[idx].kpx.fetch_add(passKpx, std::memory_order_relaxed);
++            cbWork.recordWork(slot, passKpx);
++        }
++    }
++
++    void recordComputeDispatch(int slot, uint32_t &encoderSeenMask, uint32_t dispatchKpx,
++                               uint64_t cpuUs, CommandLabelWork &cbWork) {
++        if (slot <= 0 || static_cast<unsigned>(slot) > kMaxLabelSlots) return;
++        const unsigned idx = static_cast<unsigned>(slot - 1);
++        slots_[idx].draws.fetch_add(1, std::memory_order_relaxed);
++        slots_[idx].cpuUs.fetch_add(cpuUs, std::memory_order_relaxed);
++        slots_[idx].kpx.fetch_add(dispatchKpx, std::memory_order_relaxed);
++        const uint32_t bit = 1u << idx;
++        if ((encoderSeenMask & bit) == 0) {
++            encoderSeenMask |= bit;
++            slots_[idx].passes.fetch_add(1, std::memory_order_relaxed);
++        }
++        cbWork.recordWork(slot, dispatchKpx);
++    }
++
++    void addGpuAttribution(unsigned idx, uint64_t gpuUs, bool solo) {
++        if (idx >= kMaxLabelSlots || gpuUs == 0) return;
++        slots_[idx].gpuUs.fetch_add(gpuUs, std::memory_order_relaxed);
++        if (solo) {
++            slots_[idx].gpuSoloUs.fetch_add(gpuUs, std::memory_order_relaxed);
++            slots_[idx].gpuSoloCount.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++
++    unsigned slotCount() const {
++        return count_.load(std::memory_order_acquire);
++    }
++
++    const char *slotName(unsigned idx) const {
++        return idx < kMaxLabelSlots ? names_[idx] : "";
++    }
++
++    LabelSnapshot readCumulative(unsigned idx) const {
++        LabelSnapshot s;
++        if (idx >= kMaxLabelSlots) return s;
++        s.draws = slots_[idx].draws.load(std::memory_order_relaxed);
++        s.passes = slots_[idx].passes.load(std::memory_order_relaxed);
++        s.kpx = slots_[idx].kpx.load(std::memory_order_relaxed);
++        s.cpuUs = slots_[idx].cpuUs.load(std::memory_order_relaxed);
++        s.gpuUs = slots_[idx].gpuUs.load(std::memory_order_relaxed);
++        s.gpuSoloUs = slots_[idx].gpuSoloUs.load(std::memory_order_relaxed);
++        s.gpuSoloCount = slots_[idx].gpuSoloCount.load(std::memory_order_relaxed);
++        return s;
++    }
++
++    // Formats up to maxRows compact (<= 90 char) delta telemetry rows since the previous call.
++    unsigned formatDeltaRows(char out[][92], unsigned maxRows) {
++        if (!out || maxRows == 0) return 0;
++        std::lock_guard<std::mutex> guard(reportLock_);
++        const unsigned have = count_.load(std::memory_order_acquire);
++        struct Entry {
++            unsigned idx;
++            LabelSnapshot d;
++            uint64_t score;
++        };
++        Entry entries[kMaxLabelSlots];
++        unsigned active = 0;
++        for (unsigned i = 0; i < have; ++i) {
++            const LabelSnapshot cur = readCumulative(i);
++            const LabelSnapshot &prev = last_[i];
++            LabelSnapshot d;
++            d.draws = cur.draws >= prev.draws ? cur.draws - prev.draws : 0;
++            d.passes = cur.passes >= prev.passes ? cur.passes - prev.passes : 0;
++            d.kpx = cur.kpx >= prev.kpx ? cur.kpx - prev.kpx : 0;
++            d.cpuUs = cur.cpuUs >= prev.cpuUs ? cur.cpuUs - prev.cpuUs : 0;
++            d.gpuUs = cur.gpuUs >= prev.gpuUs ? cur.gpuUs - prev.gpuUs : 0;
++            d.gpuSoloUs = cur.gpuSoloUs >= prev.gpuSoloUs ? cur.gpuSoloUs - prev.gpuSoloUs : 0;
++            d.gpuSoloCount = cur.gpuSoloCount >= prev.gpuSoloCount ? cur.gpuSoloCount - prev.gpuSoloCount : 0;
++            last_[i] = cur;
++            if (d.draws == 0 && d.gpuUs == 0 && d.cpuUs == 0) continue;
++            entries[active++] = {i, d, d.gpuUs + d.cpuUs};
++        }
++        if (active == 0) return 0;
++        std::sort(entries, entries + active, [](const Entry &a, const Entry &b) {
++            if (a.score != b.score) return a.score > b.score;
++            return a.d.kpx > b.d.kpx;
++        });
++        const unsigned emit = std::min(active, maxRows);
++        for (unsigned r = 0; r < emit; ++r) {
++            const Entry &e = entries[r];
++            const unsigned long long gTenths = (e.d.gpuUs + 50ull) / 100ull;
++            const unsigned long long sTenths = (e.d.gpuSoloUs + 50ull) / 100ull;
++            const unsigned long long cTenths = (e.d.cpuUs + 50ull) / 100ull;
++            std::snprintf(out[r], 92, "LS%u %.18s g=%llu.%llu(s=%llu.%llu) c=%llu.%llu dr=%llu p=%llu k=%lluk",
++                          r, names_[e.idx],
++                          gTenths / 10ull, gTenths % 10ull,
++                          sTenths / 10ull, sTenths % 10ull,
++                          cTenths / 10ull, cTenths % 10ull,
++                          static_cast<unsigned long long>(e.d.draws),
++                          static_cast<unsigned long long>(e.d.passes),
++                          static_cast<unsigned long long>(e.d.kpx));
++            out[r][90] = '\0';
++        }
++        return emit;
++    }
++
++private:
++    std::mutex lock_;
++    std::mutex reportLock_;
++    std::atomic<unsigned> count_{0};
++    char names_[kMaxLabelSlots][24]{};
++    SlotCounters slots_[kMaxLabelSlots];
++    LabelSnapshot last_[kMaxLabelSlots];
++};
++
++inline void CommandLabelWork::attributeGpuUs(LabelStatsTable &table, uint64_t gpuUs) const {
++    if (gpuUs == 0 || totalWeight == 0 || distinctCount == 0) return;
++    if (distinctCount == 1 && soloSlot > 0) {
++        table.addGpuAttribution(static_cast<unsigned>(soloSlot - 1), gpuUs, true);
++        return;
++    }
++    uint64_t assigned = 0;
++    unsigned maxIdx = 0;
++    uint32_t maxWeight = 0;
++    for (unsigned i = 0; i < kMaxLabelSlots; ++i) {
++        if (weight[i] == 0) continue;
++        if (weight[i] > maxWeight) {
++            maxWeight = weight[i];
++            maxIdx = i;
++        }
++        const uint64_t share = (gpuUs * static_cast<uint64_t>(weight[i])) / static_cast<uint64_t>(totalWeight);
++        if (share > 0) {
++            table.addGpuAttribution(i, share, false);
++            assigned += share;
++        }
++    }
++    if (gpuUs > assigned && maxWeight > 0) {
++        table.addGpuAttribution(maxIdx, gpuUs - assigned, false);
++    }
++}
++
++} // namespace guamp_f0
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 228d33c..ddb86d3 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -44,6 +44,7 @@ static bool nbGuampDiag(const char *env) {
+ }
+ #include "bridge/NativeMetalObjects.h"
+ #include "NativeBridgeMetalFrontend.h"
++#include "GuampF0Perf.h"
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+@@ -74,6 +75,9 @@ static std::atomic<uint64_t> gSurfacePassLoads[3];
+ // NMB_FN_ROW=0 turns the counting off.
+ static constexpr unsigned kFnSlots=24;
+ static bool gFnOn=true;
++// guamp 0065 (GUAMP_GPU_LABEL_STATS=1|2, opt-in, default off): per-pipeline-label GPU/CPU timing breakdown.
++static unsigned gF0LabelStatsMode=0;
++static guamp_f0::LabelStatsTable gF0LabelStats;
+ static std::mutex gFnLock;
+ static char gFnNames[kFnSlots][16];
+ static std::atomic<unsigned> gFnCount;
+@@ -1594,6 +1598,7 @@ static std::string quartzCoreCallers();
+ @end
+ @interface NBComputePipeline : NBObject
+ @property(nonatomic) NmbComputePipeline *handle;
++@property(nonatomic) int f0LabelSlot;
+ @end
+ @implementation NBComputePipeline
+ - (void)dealloc {nmb_compute_pipeline_release(_handle);}
+@@ -1603,6 +1608,7 @@ static std::string quartzCoreCallers();
+ @interface NBRenderPipeline : NBObject
+ @property(nonatomic) NmbRenderPipeline *handle;
+ @property(nonatomic) int fnSlot;   // guamp 0063: its fragment function's slot in the FN census (fnSlotFor), 0 for none
++@property(nonatomic) int f0LabelSlot;   // guamp 0065: label-stats slot (GUAMP_GPU_LABEL_STATS)
+ @property(nonatomic,copy) NSString *censusName;   // label and fragment function, for the draw census (gDrawCensus)
+ @end
+ @implementation NBRenderPipeline
+@@ -1680,6 +1686,7 @@ static void notified(void *context,uint64_t value) {
+  uint64_t createdUs;
+  uint32_t createCpu,createTid,commitCpu,commitTid;
+  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
++ guamp_f0::CommandLabelWork f0LabelWork;   // guamp 0065: per-label weights for GPU time attribution
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+@@ -1771,12 +1778,17 @@ static void waitForResource(id resource) {
+ }
+ @end
+ 
+-@interface NBComputeEncoder : NBEncoder
++@interface NBComputeEncoder : NBEncoder {
++@public
++ int f0LabelSlot;
++ uint32_t f0LabelSeen;
++}
+ @end
+ @implementation NBComputeEncoder
+ - (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
++ f0LabelSlot=[(NBComputePipeline *)state f0LabelSlot];   // guamp 0065
+  [self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"];
+ }
+ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
+@@ -1796,7 +1808,14 @@ static void waitForResource(id resource) {
+ - (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {
+  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
+  const uint64_t s[3]={size.width,size.height,size.depth},g[3]={group.width,group.height,group.depth};
++ const uint64_t began=gF0LabelStatsMode?nowUs():0;
+  [self check:nmb_compute_dispatch(self.handle,s,g,threads) what:"dispatch"];
++ if(gF0LabelStatsMode && f0LabelSlot>0) {   // guamp 0065
++  const uint64_t took=nowUs()-began;
++  const uint64_t tx=threads?s[0]:s[0]*(g[0]?g[0]:1),ty=threads?s[1]:s[1]*(g[1]?g[1]:1),tz=threads?(s[2]?s[2]:1):(s[2]?s[2]:1)*(g[2]?g[2]:1);
++  const uint64_t kpx=(tx*ty*tz)>>10;
++  gF0LabelStats.recordComputeDispatch(f0LabelSlot,f0LabelSeen,(uint32_t)(kpx>0xffffffffull?0xffffffffu:kpx),took,self.commandBuffer->f0LabelWork);
++ }
+ }
+ - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
+ - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
+@@ -1826,6 +1845,9 @@ static void waitForResource(id resource) {
+  int fnSlot;
+  uint32_t fnSeen,passKpx,fsKpx;
+  BOOL fsTex,fsStatic;
++ // guamp 0065 (GUAMP_GPU_LABEL_STATS): active label slot and seen mask in this render pass.
++ int f0LabelSlot;
++ uint32_t f0LabelSeen;
+ }
+ @end
+ // guamp 0063: a draw in the FN/FT census.
+@@ -1871,6 +1893,7 @@ static NSString *describeCensusTexture(id<MTLTexture> t) {
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+  if(gDrawCensus)censusPipeline=[(NBRenderPipeline *)state censusName];
+  fnSlot=[(NBRenderPipeline *)state fnSlot];   // guamp 0063
++ f0LabelSlot=[(NBRenderPipeline *)state f0LabelSlot];   // guamp 0065
+  lastPipeline=(uintptr_t)(__bridge void *)state;
+  if(lastPipelineSet && lastPipelinePushed==lastPipeline){++gStateSkipped[kStatePipeline];return;}
+  lastPipelinePushed=lastPipeline;lastPipelineSet=true;
+@@ -2036,6 +2059,7 @@ static NSString *describeCensusTexture(id<MTLTexture> t) {
+  const uint64_t began=nowUs();
+  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
+  gTimeDraw.add(began);noteDrawBucket(self,began);
++ if(gF0LabelStatsMode && f0LabelSlot>0)gF0LabelStats.recordDraw(f0LabelSlot,f0LabelSeen,passKpx,nowUs()-began,self.commandBuffer->f0LabelWork);   // guamp 0065
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
+  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
+@@ -2053,6 +2077,7 @@ static NSString *describeCensusTexture(id<MTLTexture> t) {
+  const uint64_t began=nowUs();
+  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
+  gTimeDraw.add(began);noteDrawBucket(self,began);
++ if(gF0LabelStatsMode && f0LabelSlot>0)gF0LabelStats.recordDraw(f0LabelSlot,f0LabelSeen,passKpx,nowUs()-began,self.commandBuffer->f0LabelWork);   // guamp 0065
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i {
+@@ -2431,6 +2456,7 @@ static void completed(void *context) {
+   const double gpuStart=nmb_command_buffer_gpu_time(commandBuffer.handle,false),gpuEnd=nmb_command_buffer_gpu_time(commandBuffer.handle,true);
+   const uint64_t gpu=(gpuEnd>gpuStart && gpuStart>0)?(uint64_t)((gpuEnd-gpuStart)*1e6):0;
+   if(gpu){gGpuTimed++;gGpuUs+=gpu;
++   if(gF0LabelStatsMode)commandBuffer->f0LabelWork.attributeGpuUs(gF0LabelStats,gpu);   // guamp 0065
+    if(commandBuffer->encodedWork.passes){gGpuPassUs+=gpu;gGpuPassN++;}else{gGpuCopyUs+=gpu;gGpuCopyN++;}}else gGpuUntimed++;
+   CommitRecord record{};
+   {
+@@ -2995,7 +3021,9 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  const uint64_t pipelineBegan=nowUs();
+  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);gTimePipeline.add(pipelineBegan);
+  if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;
++ if(gF0LabelStatsMode)state.f0LabelSlot=gF0LabelStats.slotFor([(NBFunction *)function name].UTF8String,nullptr,nullptr,true);   // guamp 0065
++ if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
+@@ -3009,6 +3037,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);gTimePipeline.add(pipelineBegan);
+  if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
++ if(gF0LabelStatsMode)state.f0LabelSlot=gF0LabelStats.slotFor(d.computeFunction.name.UTF8String,d.label.UTF8String,nullptr,true);   // guamp 0065
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
+@@ -3028,6 +3057,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
+  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;
+  state.fnSlot=fnSlotFor(d.fragmentFunction.name);   // guamp 0063
++ if(gF0LabelStatsMode)state.f0LabelSlot=gF0LabelStats.slotFor(d.fragmentFunction.name.UTF8String,d.label.UTF8String,d.vertexFunction.name.UTF8String,false);   // guamp 0065
+  if(gDrawCensus)state.censusName=[NSString stringWithFormat:@"%@ | %@",d.label?:@"-",d.fragmentFunction.name?:@"-"];
+  return (id<MTLRenderPipelineState>)state;
+ }
+@@ -3173,6 +3203,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  if(const char *v=getenv("NMB_FN_ROW"))gFnOn=strcmp(v,"0")!=0;   // guamp 0063
++ gF0LabelStatsMode=guamp_f0::parseEnvMode("GUAMP_GPU_LABEL_STATS");   // guamp 0065
+  // Turnip's printed GPU trace (the plugin's NativeTurnipTrace) goes beside the journal, which the board exports; without it an earlier
+  // boot's trace is removed (the cache directory persists, and 14 MiB of it overflowed the reader's 32 MiB export copy).
+  if(cache && getenv("NMB_GPU_TRACE")){
+@@ -3464,6 +3495,15 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
+      (unsigned long long)(fn[top[k]][2]>>10),(unsigned long long)fn[top[k]][0]);
+    if(top[0]<kFnSlots)row("%s",text);
+   }
++  // guamp 0065 (GUAMP_GPU_LABEL_STATS=1|2): top 4 pipeline labels by GPU+CPU time (ms) since last report.
++  if(gF0LabelStatsMode) {
++   char lsRows[4][92];
++   const unsigned n=gF0LabelStats.formatDeltaRows(lsRows,4);
++   for(unsigned i=0;i<n;i++){
++    row("%s",lsRows[i]);
++    if(gF0LabelStatsMode>=2)NBLOG(@"native-metal: %s",lsRows[i]);
++   }
++  }
+   HeavyCommit heavy[5];
+   memcpy(heavy,w.heavy,sizeof heavy);
+   std::sort(heavy,heavy+5,[](const HeavyCommit &a,const HeavyCommit &b){return a.gpu>b.gpu;});

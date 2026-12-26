@@ -1,0 +1,422 @@
+guamp: clean-room opt-in CoreAnimation fast paths (GUAMP_CA_FAST_LUMA, GUAMP_CA_SKIP_EDR, GUAMP_CA_SKIP_P3_CLAMP, 0067)
+
+Clean-room original opt-in CoreAnimation fast paths for the SDR 8-bit LCD on guamp (all off
+by default, settable via guamp-m2v-env without rebuilding):
+- GUAMP_CA_FAST_LUMA=1: attempts safe in-library lightweight copy fragment substitution for
+  luma_boost* render pipelines (verified by runtime compilation; transparent fallback to the
+  original fragment if incompatible), and skips provably in-place draws/dispatches; =2 also
+  skips LoadActionLoad render draws / compute dispatches for diagnostic A/B measurement.
+- GUAMP_CA_SKIP_EDR=1: safe in-library copy substitution for edr_scale* render pipelines +
+  in-place skip; =2 force-skips edr_scale* draws/dispatches on SDR display.
+- GUAMP_CA_SKIP_P3_CLAMP=1: skips in-place p3_clamp* (LoadActionLoad) draws on sRGB LCD.
+Emits unified F0 telemetry row only when at least one F0 switch is enabled.
+
+
+diff --git a/GuampF0Perf.h b/GuampF0Perf.h
+index 7973868..c4bb4d4 100644
+--- a/GuampF0Perf.h
++++ b/GuampF0Perf.h
+@@ -318,4 +318,135 @@ inline bool shouldAugmentIosurfaceRenderTarget(bool enabled, size_t planes,
+     return formatAllowsIosurfaceRenderTarget(pixelFormat);
+ }
+ 
++
++// ---- Opt-in CoreAnimation fast paths (0067) ----
++// Clean-room classification and substitution/skip policy for SDR LCD (guamp Adreno 610).
++// Switches (all default 0 / off, settable via guamp-m2v-env):
++//   GUAMP_CA_FAST_LUMA=1   try in-library copy fragment substitute for luma_boost*; skip in-place only
++//   GUAMP_CA_FAST_LUMA=2   above + skip luma_boost* render draws on LoadActionLoad or compute dispatches
++//   GUAMP_CA_SKIP_EDR=1    try in-library copy substitute for edr_scale*; skip in-place render/compute
++//   GUAMP_CA_SKIP_EDR=2    force-skip edr_scale* render draws and compute dispatches (SDR diagnostic)
++//   GUAMP_CA_SKIP_P3_CLAMP=1  skip in-place p3_clamp* draws on LoadActionLoad (SDR sRGB panel)
++enum class CaFastKind : uint8_t {
++    None = 0,
++    LumaBoost = 1,
++    EdrScale = 2,
++    P3Clamp = 3,
++};
++
++struct CaFastConfig {
++    unsigned fastLumaMode = 0;
++    unsigned skipEdrMode = 0;
++    unsigned skipP3ClampMode = 0;
++
++    bool anyEnabled() const {
++        return fastLumaMode != 0 || skipEdrMode != 0 || skipP3ClampMode != 0;
++    }
++};
++
++inline bool startsWith(const char *s, const char *prefix) {
++    if (!s || !prefix) return false;
++    return std::strncmp(s, prefix, std::strlen(prefix)) == 0;
++}
++
++inline bool endsWith(const char *s, const char *suffix) {
++    if (!s || !suffix) return false;
++    const size_t slen = std::strlen(s), plen = std::strlen(suffix);
++    return slen >= plen && std::strcmp(s + (slen - plen), suffix) == 0;
++}
++
++inline CaFastKind classifyCaFastKind(const char *fnName, const char *label) {
++    if (startsWith(fnName, "luma_boost")) return CaFastKind::LumaBoost;
++    if (startsWith(fnName, "edr_scale")) return CaFastKind::EdrScale;
++    if (startsWith(fnName, "p3_clamp")) return CaFastKind::P3Clamp;
++    if (label && (!fnName || !fnName[0])) {
++        if (std::strstr(label, "luma_boost") || std::strstr(label, "_Tlub")) return CaFastKind::LumaBoost;
++        if (std::strstr(label, "edr_scale")) return CaFastKind::EdrScale;
++        if (std::strstr(label, "p3_clamp") || std::strstr(label, "_Tp3c")) return CaFastKind::P3Clamp;
++    }
++    return CaFastKind::None;
++}
++
++inline bool shouldTryCopySubstitute(CaFastKind kind, const CaFastConfig &cfg) {
++    if (kind == CaFastKind::LumaBoost) return cfg.fastLumaMode >= 1;
++    if (kind == CaFastKind::EdrScale) return cfg.skipEdrMode == 1;
++    return false;
++}
++
++inline bool shouldSkipRenderDraw(CaFastKind kind, const CaFastConfig &cfg, bool substituted,
++                                 bool inPlaceSameTex, bool loadActionLoad) {
++    if (substituted || kind == CaFastKind::None) return false;
++    switch (kind) {
++        case CaFastKind::EdrScale:
++            if (cfg.skipEdrMode >= 2) return true;
++            return cfg.skipEdrMode == 1 && inPlaceSameTex;
++        case CaFastKind::LumaBoost:
++            if (cfg.fastLumaMode == 1) return inPlaceSameTex;
++            if (cfg.fastLumaMode >= 2) return inPlaceSameTex || loadActionLoad;
++            return false;
++        case CaFastKind::P3Clamp:
++            return cfg.skipP3ClampMode >= 1 && loadActionLoad;
++        case CaFastKind::None:
++        default:
++            return false;
++    }
++}
++
++inline bool shouldSkipComputeDispatch(CaFastKind kind, const CaFastConfig &cfg, bool inPlace) {
++    if (kind == CaFastKind::None) return false;
++    switch (kind) {
++        case CaFastKind::EdrScale:
++            return cfg.skipEdrMode >= 2 || (cfg.skipEdrMode == 1 && inPlace);
++        case CaFastKind::LumaBoost:
++            return cfg.fastLumaMode >= 2 || (cfg.fastLumaMode == 1 && inPlace);
++        case CaFastKind::P3Clamp:
++            return cfg.skipP3ClampMode >= 1 && inPlace;
++        case CaFastKind::None:
++        default:
++            return false;
++    }
++}
++
++// Selects matching lightweight copy/passthrough fragment candidate names present in libNames,
++// preferring matching half (_lph) vs float (_lpf) precision. Returns count written to outNames.
++inline unsigned selectCopySubstituteCandidates(const char *origFragName,
++                                               const char *const *libNames, size_t libCount,
++                                               const char **outNames, unsigned maxOut) {
++    if (!libNames || libCount == 0 || !outNames || maxOut == 0) return 0;
++    const bool preferFloat = endsWith(origFragName, "_lpf");
++    static const char *const kHalfPriority[] = {
++        "inplace_copy_lph",
++        "inplace_copy",
++        "copy_frag_lph",
++        "copy_lph",
++        "passthrough_frag_lph",
++        "image_rect_blit_frag_lph",
++        "read_surf_frag",
++        "image_rect_blit_frag_lpf",
++    };
++    static const char *const kFloatPriority[] = {
++        "inplace_copy_lpf",
++        "inplace_copy",
++        "copy_frag_lpf",
++        "copy_lpf",
++        "passthrough_frag_lpf",
++        "image_rect_blit_frag_lpf",
++        "read_surf_frag",
++        "image_rect_blit_frag_lph",
++    };
++    const char *const *order = preferFloat ? kFloatPriority : kHalfPriority;
++    const size_t orderCount = preferFloat ? (sizeof(kFloatPriority) / sizeof(kFloatPriority[0]))
++                                          : (sizeof(kHalfPriority) / sizeof(kHalfPriority[0]));
++    unsigned found = 0;
++    for (size_t c = 0; c < orderCount && found < maxOut; ++c) {
++        for (size_t i = 0; i < libCount; ++i) {
++            if (libNames[i] && std::strcmp(libNames[i], order[c]) == 0) {
++                outNames[found++] = libNames[i];
++                break;
++            }
++        }
++    }
++    return found;
++}
++
+ } // namespace guamp_f0
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 4789e7a..79d99fe 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -81,6 +81,9 @@ static guamp_f0::LabelStatsTable gF0LabelStats;
+ // guamp 0066 (GUAMP_CA_RENDER_TARGET_IOSURFACE=1, opt-in, default off): augment ShaderRead-only IOSurfaces with RenderTarget.
+ static bool gF0RtIosurfaceOn=false;
+ static std::atomic<uint64_t> gF0RtAugmented,gF0RtFallback;
++// guamp 0067 (GUAMP_CA_FAST_LUMA, GUAMP_CA_SKIP_EDR, GUAMP_CA_SKIP_P3_CLAMP, opt-in, default off): CA fast paths.
++static guamp_f0::CaFastConfig gF0CaCfg;
++static std::atomic<uint64_t> gF0CaSubOk,gF0CaSubFallback,gF0EdrSkip,gF0LumaSkip,gF0P3Skip,gF0CompSkip;
+ static std::mutex gFnLock;
+ static char gFnNames[kFnSlots][16];
+ static std::atomic<unsigned> gFnCount;
+@@ -1444,6 +1447,7 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
+ @end
+ @interface NBFunction : NBObject
+ @property(nonatomic) NmbFunction *handle;
++@property(nonatomic,weak) NBLibrary *library;   // guamp 0067
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLFunctionType functionType;
+ @property(nonatomic) std::string constantsText;   // name:type:hex of each constant value it was specialized with (the journal's)
+@@ -1524,7 +1528,7 @@ static std::string quartzCoreCallers();
+   noteProblem([NSString stringWithFormat:@"specialized function %@: %@",name,lastError()]);
+   if(error)*error=nbError([NSString stringWithFormat:@"specialized function: %@",lastError()]);return nil;
+  }
+- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
++ NBFunction *function=[NBFunction new];function.handle=handle;function.library=self;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  function.constantsText=text;if(error)*error=nil;return (id<MTLFunction>)function;
+ }
+ - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+@@ -1588,20 +1592,21 @@ static std::string quartzCoreCallers();
+  const uint64_t functionBegan=nowUs();
+  NmbFunction *handle=name?nmb_function_new(_handle,name.UTF8String):nullptr;gTimeFunction.add(functionBegan);
+  if(!handle)return nil;
+- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
++ NBFunction *function=[NBFunction new];function.handle=handle;function.library=self;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  return (id<MTLFunction>)function;
+ }
+ // Shader priming (PrimeShaders.h): the function with each of its function constants set to zero, or nil.
+ - (id<MTLFunction>)nb_newFunctionWithZeroConstants:(NSString *)name {
+  NmbFunction *handle=name?nmb_function_new_zero_constants(_handle,name.UTF8String):nullptr;
+  if(!handle)return nil;
+- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
++ NBFunction *function=[NBFunction new];function.handle=handle;function.library=self;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  return (id<MTLFunction>)function;
+ }
+ @end
+ @interface NBComputePipeline : NBObject
+ @property(nonatomic) NmbComputePipeline *handle;
+ @property(nonatomic) int f0LabelSlot;
++@property(nonatomic) uint8_t f0FastKind;   // guamp 0067
+ @end
+ @implementation NBComputePipeline
+ - (void)dealloc {nmb_compute_pipeline_release(_handle);}
+@@ -1612,6 +1617,8 @@ static std::string quartzCoreCallers();
+ @property(nonatomic) NmbRenderPipeline *handle;
+ @property(nonatomic) int fnSlot;   // guamp 0063: its fragment function's slot in the FN census (fnSlotFor), 0 for none
+ @property(nonatomic) int f0LabelSlot;   // guamp 0065: label-stats slot (GUAMP_GPU_LABEL_STATS)
++@property(nonatomic) uint8_t f0FastKind;   // guamp 0067: guamp_f0::CaFastKind
++@property(nonatomic) BOOL f0Substituted;   // guamp 0067: fragment substituted with lightweight copy
+ @property(nonatomic,copy) NSString *censusName;   // label and fragment function, for the draw census (gDrawCensus)
+ @end
+ @implementation NBRenderPipeline
+@@ -1785,6 +1792,8 @@ static void waitForResource(id resource) {
+ @public
+  int f0LabelSlot;
+  uint32_t f0LabelSeen;
++ uint8_t f0FastKind;
++ NmbTexture *f0CompTex0,*f0CompTex1;
+ }
+ @end
+ @implementation NBComputeEncoder
+@@ -1792,6 +1801,7 @@ static void waitForResource(id resource) {
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+  f0LabelSlot=[(NBComputePipeline *)state f0LabelSlot];   // guamp 0065
++ f0FastKind=[(NBComputePipeline *)state f0FastKind];   // guamp 0067
+  [self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"];
+ }
+ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
+@@ -1800,7 +1810,10 @@ static void waitForResource(id resource) {
+  for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:0];
+ }
+ - (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:0];}
+-- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:0];}
++- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
++ if(i<=1 && gF0CaCfg.anyEnabled()){NmbTexture *h=(t && [(id)t isKindOfClass:[NBTexture class]])?[(NBTexture *)t handle]:nullptr;if(i==0)f0CompTex0=h;else f0CompTex1=h;}   // guamp 0067
++ [self texture:t index:i stage:0];
++}
+ - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:0];
+ }
+@@ -1809,6 +1822,17 @@ static void waitForResource(id resource) {
+  [self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:"setThreadgroupMemoryLength"];
+ }
+ - (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {
++ if(f0FastKind && gF0CaCfg.anyEnabled()) {   // guamp 0067
++  const auto kind=static_cast<guamp_f0::CaFastKind>(f0FastKind);
++  const bool inPlace=(f0CompTex1==nullptr || f0CompTex0==f0CompTex1);
++  if(guamp_f0::shouldSkipComputeDispatch(kind,gF0CaCfg,inPlace)) {
++   gF0CompSkip++;
++   if(kind==guamp_f0::CaFastKind::EdrScale)gF0EdrSkip++;
++   else if(kind==guamp_f0::CaFastKind::LumaBoost)gF0LumaSkip++;
++   else if(kind==guamp_f0::CaFastKind::P3Clamp)gF0P3Skip++;
++   return;
++  }
++ }
+  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
+  const uint64_t s[3]={size.width,size.height,size.depth},g[3]={group.width,group.height,group.depth};
+  const uint64_t began=gF0LabelStatsMode?nowUs():0;
+@@ -1851,6 +1875,11 @@ static void waitForResource(id resource) {
+  // guamp 0065 (GUAMP_GPU_LABEL_STATS): active label slot and seen mask in this render pass.
+  int f0LabelSlot;
+  uint32_t f0LabelSeen;
++ // guamp 0067 (CA fast paths): active pipeline fast-path class and attachment/source handles.
++ uint8_t f0FastKind;
++ BOOL f0Substituted;
++ uint32_t f0Color0Load;
++ NmbTexture *f0Color0Handle,*f0FragTex0Handle;
+ }
+ @end
+ // guamp 0063: a draw in the FN/FT census.
+@@ -1897,6 +1926,7 @@ static NSString *describeCensusTexture(id<MTLTexture> t) {
+  if(gDrawCensus)censusPipeline=[(NBRenderPipeline *)state censusName];
+  fnSlot=[(NBRenderPipeline *)state fnSlot];   // guamp 0063
+  f0LabelSlot=[(NBRenderPipeline *)state f0LabelSlot];   // guamp 0065
++ f0FastKind=[(NBRenderPipeline *)state f0FastKind];f0Substituted=[(NBRenderPipeline *)state f0Substituted];   // guamp 0067
+  lastPipeline=(uintptr_t)(__bridge void *)state;
+  if(lastPipelineSet && lastPipelinePushed==lastPipeline){++gStateSkipped[kStatePipeline];return;}
+  lastPipelinePushed=lastPipeline;lastPipelineSet=true;
+@@ -1926,6 +1956,7 @@ static NSString *describeCensusTexture(id<MTLTexture> t) {
+    if(pixels>=900000){fsTex=YES;fsKpx=(uint32_t)(pixels>>10);fsStatic=fsSurfaceStatic(((NBTexture *)t).surface);}
+   }
+  }
++ if(i==0 && gF0CaCfg.anyEnabled())f0FragTex0Handle=(t && [(id)t isKindOfClass:[NBTexture class]])?[(NBTexture *)t handle]:nullptr;   // guamp 0067
+  [self texture:t index:i stage:2];
+ }
+ - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+@@ -2056,6 +2087,17 @@ static NSString *describeCensusTexture(id<MTLTexture> t) {
+  gTimeState[kStateBlend].add(began);
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
++ if(f0FastKind && gF0CaCfg.anyEnabled()) {   // guamp 0067
++  const auto kind=static_cast<guamp_f0::CaFastKind>(f0FastKind);
++  const bool inPlace=(f0Color0Handle!=nullptr && f0FragTex0Handle==f0Color0Handle);
++  const bool load=(f0Color0Load==(uint32_t)MTLLoadActionLoad);
++  if(guamp_f0::shouldSkipRenderDraw(kind,gF0CaCfg,f0Substituted!=NO,inPlace,load)) {
++   if(kind==guamp_f0::CaFastKind::EdrScale)gF0EdrSkip++;
++   else if(kind==guamp_f0::CaFastKind::LumaBoost)gF0LumaSkip++;
++   else if(kind==guamp_f0::CaFastKind::P3Clamp)gF0P3Skip++;
++   return;
++  }
++ }
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(gDrawCensus)censusDraw(self,n,i);
+  if(gFnOn)noteFnDraw(self);   // guamp 0063
+@@ -2074,6 +2116,17 @@ static NSString *describeCensusTexture(id<MTLTexture> t) {
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+  [self.commandBuffer.resourceOwners addObject:b];
++ if(f0FastKind && gF0CaCfg.anyEnabled()) {   // guamp 0067
++  const auto kind=static_cast<guamp_f0::CaFastKind>(f0FastKind);
++  const bool inPlace=(f0Color0Handle!=nullptr && f0FragTex0Handle==f0Color0Handle);
++  const bool load=(f0Color0Load==(uint32_t)MTLLoadActionLoad);
++  if(guamp_f0::shouldSkipRenderDraw(kind,gF0CaCfg,f0Substituted!=NO,inPlace,load)) {
++   if(kind==guamp_f0::CaFastKind::EdrScale)gF0EdrSkip++;
++   else if(kind==guamp_f0::CaFastKind::LumaBoost)gF0LumaSkip++;
++   else if(kind==guamp_f0::CaFastKind::P3Clamp)gF0P3Skip++;
++   return;
++  }
++ }
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(gDrawCensus)censusDraw(self,n,i);
+  if(gFnOn)noteFnDraw(self);   // guamp 0063
+@@ -2308,6 +2361,7 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs);
+  NmbEncoder *encoder=self.committed?nullptr:nmb_render_encoder_new(_handle,&pass);
+  gTimePassOpen.add(began);
+  NBRenderEncoder *render=[NBRenderEncoder new];render->passKpx=(uint32_t)(passPixels>>10);   // guamp 0063
++ render->f0Color0Handle=pass.colors[0].texture;render->f0Color0Load=(uint32_t)pass.colors[0].load;   // guamp 0067
+  return [self encoder:render handle:encoder what:@"renderCommandEncoder"];
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+@@ -3035,6 +3089,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;
+  if(gF0LabelStatsMode)state.f0LabelSlot=gF0LabelStats.slotFor([(NBFunction *)function name].UTF8String,nullptr,nullptr,true);   // guamp 0065
++ if(gF0CaCfg.anyEnabled())state.f0FastKind=(uint8_t)guamp_f0::classifyCaFastKind([(NBFunction *)function name].UTF8String,nullptr);   // guamp 0067
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+@@ -3050,6 +3105,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  if(!handle)return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
+  if(gF0LabelStatsMode)state.f0LabelSlot=gF0LabelStats.slotFor(d.computeFunction.name.UTF8String,d.label.UTF8String,nullptr,true);   // guamp 0065
++ if(gF0CaCfg.anyEnabled())state.f0FastKind=(uint8_t)guamp_f0::classifyCaFastKind(d.computeFunction.name.UTF8String,d.label.UTF8String);   // guamp 0067
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
+@@ -3063,13 +3119,42 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+  std::vector<NmbBinaryArchive *> archives;
+  if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
++ const guamp_f0::CaFastKind f0Kind=gF0CaCfg.anyEnabled()?guamp_f0::classifyCaFastKind(d.fragmentFunction.name.UTF8String,d.label.UTF8String):guamp_f0::CaFastKind::None;   // guamp 0067
++ bool f0Substituted=false;
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+- NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);delete p;gTimePipeline.add(pipelineBegan);
++ NmbRenderPipeline *handle=nullptr;
++ if(guamp_f0::shouldTryCopySubstitute(f0Kind,gF0CaCfg) && [(id)d.fragmentFunction isKindOfClass:[NBFunction class]]) {   // guamp 0067
++  NBFunction *origFn=(NBFunction *)d.fragmentFunction;
++  NBLibrary *lib=origFn.library;
++  if(lib && lib.handle) {
++   const uint32_t fnCount=nmb_library_function_count(lib.handle);
++   std::vector<std::string> storage;storage.reserve(fnCount);
++   std::vector<const char *> ptrs;ptrs.reserve(fnCount);
++   for(uint32_t i=0;i<fnCount;i++){char nm[256];nmb_library_function_name(lib.handle,i,nm,sizeof nm);storage.emplace_back(nm);}
++   for(const std::string &s:storage)ptrs.push_back(s.c_str());
++   const char *cands[8]={};
++   const unsigned nCands=guamp_f0::selectCopySubstituteCandidates(origFn.name.UTF8String,ptrs.data(),ptrs.size(),cands,8);
++   NmbFunction *savedFrag=p->fragment;
++   for(unsigned c=0;c<nCands;c++) {
++    NmbFunction *subFn=nmb_function_new(lib.handle,cands[c]);
++    if(!subFn)continue;
++    p->fragment=subFn;
++    handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);
++    nmb_function_release(subFn);
++    if(handle){f0Substituted=true;gF0CaSubOk++;NBLOG(@"native-metal: F0 substituted %@ -> %s",origFn.name,cands[c]);break;}
++    p->fragment=savedFrag;
++   }
++   if(!handle){p->fragment=savedFrag;gF0CaSubFallback++;}
++  }
++ }
++ if(!handle)handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);
++ delete p;gTimePipeline.add(pipelineBegan);
+  journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
+  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
+  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;
+  state.fnSlot=fnSlotFor(d.fragmentFunction.name);   // guamp 0063
+  if(gF0LabelStatsMode)state.f0LabelSlot=gF0LabelStats.slotFor(d.fragmentFunction.name.UTF8String,d.label.UTF8String,d.vertexFunction.name.UTF8String,false);   // guamp 0065
++ state.f0FastKind=(uint8_t)f0Kind;state.f0Substituted=f0Substituted?YES:NO;   // guamp 0067
+  if(gDrawCensus)state.censusName=[NSString stringWithFormat:@"%@ | %@",d.label?:@"-",d.fragmentFunction.name?:@"-"];
+  return (id<MTLRenderPipelineState>)state;
+ }
+@@ -3217,6 +3302,9 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  if(const char *v=getenv("NMB_FN_ROW"))gFnOn=strcmp(v,"0")!=0;   // guamp 0063
+  gF0LabelStatsMode=guamp_f0::parseEnvMode("GUAMP_GPU_LABEL_STATS");   // guamp 0065
+  gF0RtIosurfaceOn=guamp_f0::parseEnvFlag("GUAMP_CA_RENDER_TARGET_IOSURFACE");   // guamp 0066
++ gF0CaCfg.fastLumaMode=guamp_f0::parseEnvMode("GUAMP_CA_FAST_LUMA");   // guamp 0067
++ gF0CaCfg.skipEdrMode=guamp_f0::parseEnvMode("GUAMP_CA_SKIP_EDR");   // guamp 0067
++ gF0CaCfg.skipP3ClampMode=guamp_f0::parseEnvMode("GUAMP_CA_SKIP_P3_CLAMP");   // guamp 0067
+  // Turnip's printed GPU trace (the plugin's NativeTurnipTrace) goes beside the journal, which the board exports; without it an earlier
+  // boot's trace is removed (the cache directory persists, and 14 MiB of it overflowed the reader's 32 MiB export copy).
+  if(cache && getenv("NMB_GPU_TRACE")){
+@@ -3517,8 +3605,12 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
+     if(gF0LabelStatsMode>=2)NBLOG(@"native-metal: %s",lsRows[i]);
+    }
+   }
+-  // guamp 0066 (GUAMP_CA_RENDER_TARGET_IOSURFACE=1): F0 status row (augmented/fallback counts).
+-  if(gF0RtIosurfaceOn)row("F0 rt=%llu/%llu",(unsigned long long)gF0RtAugmented.load(),(unsigned long long)gF0RtFallback.load());
++  // guamp 0066/0067: unified F0 status row (only emitted when any F0 fast-path switch is active).
++  if(gF0RtIosurfaceOn || gF0CaCfg.anyEnabled())row("F0 rt=%llu/%llu sub=%llu/%llu skip=e%llu/l%llu/p%llu/c%llu",
++   (unsigned long long)gF0RtAugmented.load(),(unsigned long long)gF0RtFallback.load(),
++   (unsigned long long)gF0CaSubOk.load(),(unsigned long long)gF0CaSubFallback.load(),
++   (unsigned long long)gF0EdrSkip.load(),(unsigned long long)gF0LumaSkip.load(),
++   (unsigned long long)gF0P3Skip.load(),(unsigned long long)gF0CompSkip.load());
+   HeavyCommit heavy[5];
+   memcpy(heavy,w.heavy,sizeof heavy);
+   std::sort(heavy,heavy+5,[](const HeavyCommit &a,const HeavyCommit &b){return a.gpu>b.gpu;});
